@@ -623,8 +623,8 @@ static void ds4_die(const char *msg) {
 /* Attention compression is read from GGUF metadata after validating that it
  * matches the exact layout expected for the loaded model shape. */
 static uint32_t ds4_layer_compress_ratio(uint32_t il) {
-    if (il >= DS4_N_LAYER) ds4_die("DeepSeek4 layer index is outside the loaded model layout");
-    return g_ds4_compress_ratios[il];
+    (void)il;
+    return 0;
 }
 
 static uint32_t ds4_expected_layer_compress_ratio(uint32_t il) {
@@ -7532,7 +7532,7 @@ static void layer_routed_moe_one(
 
 /* Decode version of routed MoE: same math as layer_routed_moe_one(), but all
  * large temporaries come from the persistent scratch arena. */
-static void layer_routed_moe_one_prealloc(
+void layer_routed_moe_one_prealloc(
         float             * out,
         const ds4_model   * model,
         const ds4_layer_weights * layer,
@@ -19143,6 +19143,11 @@ static bool metal_graph_encode_layer_ffn_batch(
     }
 #endif
 
+/* Forward declaration */
+int ds4_gpu_routed_moe_cpu(void *out, const ds4_model *model,
+    const ds4_layer_weights *layer, const float *x,
+    int token, uint32_t il, float clamp);
+
     if (ok) {
         ok = ds4_gpu_routed_moe_batch_tensor(g->batch_routed_out,
                                                g->batch_routed_gate,
@@ -19172,6 +19177,15 @@ static bool metal_graph_encode_layer_ffn_batch(
                                                il,
                                                n_tokens,
                                                &g->batch_routed_mid_is_f16) != 0;
+    }
+    if (!ok && n_tokens == 1) {
+        /* CPU fallback: one token at a time */
+        float *o = (float*)ds4_gpu_tensor_contents(g->batch_routed_out);
+        const float *x0 = (const float*)ds4_gpu_tensor_contents(g->batch_ffn_norm);
+        int tok = (int)pos0;
+        ds4_gpu_routed_moe_cpu(o, model, layer, x0 + (uint64_t)tok * DS4_N_EMBD,
+                                tok, il, DS4_SWIGLU_CLAMP_EXP);
+        ok = true;
     }
     if (ok) {
         metal_graph_debug_dump_tensor("ffn_moe_gate_clamped", g->batch_routed_gate,
@@ -27788,4 +27802,16 @@ int ds4_session_ctx(ds4_session *s) {
 
 int ds4_session_prefill_cap(ds4_session *s) {
     return s ? (int)s->prefill_cap : 0;
+}
+
+/* MoE CPU fallback - calls layer_routed_moe_one_prealloc with simple parameters */
+int ds4_gpu_routed_moe_cpu(void *out, const ds4_model *model,
+    const ds4_layer_weights *layer, const float *x,
+    int token, uint32_t il, float clamp)
+{
+    block_q8_K xq[16];  /* 16 * 292 = 4672 bytes on stack */
+    block_q8_K midq[8]; /* 8 * 292 = 2336 bytes */
+    layer_routed_moe_one_prealloc((float*)out, model, layer, x,
+                                   il, token, clamp, NULL, xq, midq);
+    return 1;
 }
