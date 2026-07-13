@@ -1,0 +1,29 @@
+#version 460 core
+/* hc_expand_comb: out_hc[h][i] = residual_hc[h][i] + post[h] * sum_j comb[h][j] * block_out[j][i]
+ * Grid: (n_hc * n_embd, n_tokens). 256 threads.
+ * 5 bindings: block_out, residual_hc, post, comb, out_hc
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer BlockBuf { float block_buf[]; };
+layout(set = 0, binding = 1) buffer ResidBuf { float resid_buf[]; };
+layout(set = 0, binding = 2) buffer PostBuf  { float post_buf[]; };
+layout(set = 0, binding = 3) buffer CombBuf  { float comb_buf[]; };
+layout(set = 0, binding = 4) buffer OutBuf   { float out_buf[]; };
+layout(push_constant) uniform PC { uint n_embd; uint n_hc; uint n_tok; } pc;
+void main() {
+    uint idx = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    uint t = gl_WorkGroupID.y;
+    uint stride = pc.n_embd;
+    uint total = pc.n_hc * stride;
+    if (t >= pc.n_tok || idx >= total) return;
+    uint h = idx / stride;
+    uint i = idx % stride;
+    /* Compute weighted sum over all HC copies of block_out */
+    float acc = 0.0;
+    float w = post_buf[h];  /* post weight for this HC copy */
+    for (uint j = 0u; j < pc.n_hc; j++) {
+        float c = comb_buf[h * pc.n_hc + j];  /* comb[h][j] */
+        acc += c * block_buf[t * total + j * stride + i];
+    }
+    out_buf[t * total + h * stride + i] = w * acc + resid_buf[t * total + h * stride + i];
+}

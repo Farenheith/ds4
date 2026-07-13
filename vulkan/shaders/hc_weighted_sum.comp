@@ -1,0 +1,20 @@
+#version 460 core
+/* hc_weighted_sum: out[i] = sum_h(rhc[h][i] * split[h])
+ * Grid: (n_embd, n_tokens). One thread per element.
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer RHCBuf { float rhc_buf[]; };
+layout(set = 0, binding = 1) buffer SplitBuf { float split_buf[]; };
+layout(set = 0, binding = 2) buffer OutBuf { float out_buf[]; };
+layout(push_constant) uniform PC { uint n_embd; uint n_hc; uint n_tok; } pc;
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    uint t = gl_WorkGroupID.y;
+    if (i >= pc.n_embd || t >= pc.n_tok) return;
+    float val = 0.0;
+    uint stride = pc.n_embd;
+    for (uint h = 0u; h < pc.n_hc; h++)
+        val += rhc_buf[t * pc.n_hc * stride + h * stride + i] * split_buf[t * (2u * pc.n_hc + pc.n_hc * pc.n_hc) + h];
+    out_buf[t * pc.n_embd + i] = val;
+}
+

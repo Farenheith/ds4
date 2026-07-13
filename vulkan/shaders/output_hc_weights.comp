@@ -1,0 +1,27 @@
+#version 460 core
+/* output_hc_weights: softmax(scale[0] * pre[h] + base[0]) for h in 0..n_hc-1
+ * Grid: (1, n_tok). Single thread.
+ */
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer PreBuf { float pre_buf[]; };
+layout(set = 0, binding = 1) buffer ScaleBaseBuf { float sb_buf[]; };
+layout(set = 0, binding = 2) buffer OutBuf { float out_buf[]; };
+layout(push_constant) uniform PC { uint n_hc; uint n_tok; } pc;
+void main() {
+    uint t = gl_WorkGroupID.y;
+    if (t >= pc.n_tok) return;
+    float mx = -1e38;
+    for (uint h = 0u; h < pc.n_hc; h++) {
+        float v = sb_buf[0] * pre_buf[t * pc.n_hc + h] + sb_buf[1];
+        if (v > mx) mx = v;
+    }
+    float sum = 0.0;
+    for (uint h = 0u; h < pc.n_hc; h++) {
+        float v = sb_buf[0] * pre_buf[t * pc.n_hc + h] + sb_buf[1];
+        float ex = exp(v - mx);
+        out_buf[t * pc.n_hc + h] = ex; sum += ex;
+    }
+    float inv = 1.0 / (sum + 1e-10);
+    for (uint h = 0u; h < pc.n_hc; h++) out_buf[t * pc.n_hc + h] *= inv;
+}
+

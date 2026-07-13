@@ -1,0 +1,17 @@
+#version 460 core
+/* repeat_hc: out[h][i] = row[i] for h in 0..n_hc-1
+ * Grid: (n_embd, n_tok). 256 threads.
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer RowBuf { float row_buf[]; };
+layout(set = 0, binding = 1) buffer OutBuf { float out_buf[]; };
+layout(push_constant) uniform PC { uint n_embd; uint n_hc; uint n_tok; } pc;
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    uint t = gl_WorkGroupID.y;
+    if (i >= pc.n_embd || t >= pc.n_tok) return;
+    float val = row_buf[t * pc.n_embd + i];
+    for (uint h = 0u; h < pc.n_hc; h++)
+        out_buf[t * pc.n_hc * pc.n_embd + h * pc.n_embd + i] = val;
+}
+

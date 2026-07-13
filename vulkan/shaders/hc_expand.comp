@@ -1,0 +1,23 @@
+#version 460 core
+/* hc_expand: out_hc[h][i] = split[n_hc + h] * block_out[i] + residual_hc[h][i]
+ * Grid: (n_embd * n_hc, n_tokens). 256 threads.
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer BlockBuf { float block_buf[]; };
+layout(set = 0, binding = 1) buffer ResidBuf { float resid_buf[]; };
+layout(set = 0, binding = 2) buffer SplitBuf { float split_buf[]; };
+layout(set = 0, binding = 3) buffer OutBuf { float out_buf[]; };
+layout(push_constant) uniform PC { uint n_embd; uint n_hc; uint n_tok; } pc;
+void main() {
+    uint idx = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    uint t = gl_WorkGroupID.y;
+    if (t >= pc.n_tok) return;
+    uint stride = pc.n_embd;
+    uint total = pc.n_hc * stride;
+    if (idx >= total) return;
+    uint h = idx / stride;
+    uint i = idx % stride;
+    float w = split_buf[t * (2u * pc.n_hc + pc.n_hc * pc.n_hc) + pc.n_hc + h];
+    out_buf[t * total + h * stride + i] = w * block_buf[t * stride + i] + resid_buf[t * total + h * stride + i];
+}
+

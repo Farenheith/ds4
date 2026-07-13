@@ -1,0 +1,60 @@
+#version 460 core
+/* attention_decode_raw: softmax attention with MLA sinks.
+ * K = raw_kv[pos][h] + sinks[h], V = raw_kv[pos][h] + sinks[h]
+ * Grid: (n_head, n_tokens). local_size_x = 1.
+ */
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer QBuf   { float q_buf[]; };
+layout(set = 0, binding = 1) buffer KVBuf  { float kv_buf[]; };
+layout(set = 0, binding = 2) buffer SinkBuf { float sink_buf[]; };
+layout(set = 0, binding = 3) buffer OutBuf  { float out_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint n_head; uint head_dim; uint n_tok; uint n_raw;
+    uint raw_cap; uint window; uint pos0; uint raw_start;
+    uint use_sinks;
+} pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x; uint t = gl_WorkGroupID.y;
+    if (h >= pc.n_head || t >= pc.n_tok) return;
+    uint hs = pc.head_dim, rs = pc.n_head * hs;
+    uint q_off = t * rs + h * hs;
+    uint n_kv = pc.n_raw < pc.window ? pc.n_raw : pc.window;
+    uint kv_start = (pc.n_raw >= pc.window) ? (pc.pos0 + pc.n_tok - pc.window) : 0u;
+    float q[128];
+    for (uint i = 0u; i < hs; i++) q[i] = q_buf[q_off + i];
+    float sink_h = (pc.use_sinks != 0u && h < (8192u >> 2u)) ? sink_buf[h] : 0.0;
+
+    /* Pass 1: max score */
+    float max_score = -1e38;
+    for (uint k = 0u; k < n_kv; k++) {
+        uint kv_idx = (kv_start + k) % pc.raw_cap;
+        uint kv_off = kv_idx * rs + h * hs;
+        double score = 0.0;
+        for (uint i = 0u; i < hs; i++)
+            score += double(q[i]) * double(kv_buf[kv_off + i] + sink_h);
+        score /= double(sqrt(float(hs)));
+        if (float(score) > max_score) max_score = float(score);
+    }
+
+    /* Pass 2: softmax denominator and weighted sum */
+    double sum_exp = 0.0;
+    double w[128]; for (uint i = 0u; i < hs; i++) w[i] = 0.0;
+    for (uint k = 0u; k < n_kv; k++) {
+        uint kv_idx = (kv_start + k) % pc.raw_cap;
+        uint kv_off = kv_idx * rs + h * hs;
+        double score = 0.0;
+        for (uint i = 0u; i < hs; i++)
+            score += double(q[i]) * double(kv_buf[kv_off + i] + sink_h);
+        score /= double(sqrt(float(hs)));
+        float es = exp(float(score) - max_score);
+        sum_exp += double(es);
+        for (uint i = 0u; i < hs; i++)
+            w[i] += double(es) * double(kv_buf[kv_off + i] + sink_h);
+    }
+    float inv = float(1.0 / sum_exp);
+    uint o_off = t * rs + h * hs;
+    for (uint i = 0u; i < hs; i++) out_buf[o_off + i] = float(w[i]) * inv;
+}
+

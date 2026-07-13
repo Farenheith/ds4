@@ -1,0 +1,61 @@
+#version 460 core
+/* hc_split_sinkhorn: split = softmax(scale[p] * mix[p*n_hc + h] + base[p])
+ * Then identity comb matrix.
+ * Grid: (1, 1). Single workgroup of 256 threads for n_hc <= 4.
+ */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer MixBuf { float mix_buf[]; };
+layout(set = 0, binding = 1) buffer ScaleBaseBuf { float scale_base_buf[]; };
+layout(set = 0, binding = 2) buffer OutBuf { float out_buf[]; };
+layout(push_constant) uniform PC { uint n_hc; uint n_tok; uint stride; } pc;
+shared float s_max[4];
+shared float s_sum[4];
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    if (t >= pc.n_tok) return;
+    uint lid = gl_LocalInvocationIndex;
+    uint n_parts = 2u;
+    uint base = t * (2u * pc.n_hc + pc.n_hc * pc.n_hc);
+    /* Part 0 and 1: find max and sum for softmax */
+    if (lid < n_parts) {
+        float mx = -1e38;
+        for (uint h = lid; h < pc.n_hc; h += n_parts) {
+            float v = scale_base_buf[lid] * mix_buf[t * pc.n_hc + h] + scale_base_buf[n_parts + lid];
+            if (v > mx) mx = v;
+        }
+        s_max[lid] = mx;
+    }
+    barrier();
+    if (lid < n_parts) {
+        /* Reduce max across workgroup for this part */
+        for (uint i = n_parts; i < 256u; i += n_parts) {
+            if (i < pc.n_hc) {
+                float v = scale_base_buf[lid] * mix_buf[t * pc.n_hc + i + lid] + scale_base_buf[n_parts + lid];
+                if (v > s_max[lid]) s_max[lid] = v;
+            }
+        }
+    }
+    barrier();
+    if (lid < n_parts) {
+        float sm = 0.0;
+        for (uint h = lid; h < pc.n_hc; h += n_parts) {
+            float v = scale_base_buf[lid] * mix_buf[t * pc.n_hc + h] + scale_base_buf[n_parts + lid];
+            out_buf[base + h] = exp(v - s_max[lid]);
+            sm += out_buf[base + h];
+        }
+        s_sum[lid] = sm;
+    }
+    barrier();
+    if (lid < n_parts) {
+        float inv = 1.0 / (s_sum[lid] + 1e-10);
+        for (uint h = lid; h < pc.n_hc; h += n_parts)
+            out_buf[base + h] *= inv;
+    }
+    /* Identity comb matrix */
+    if (lid < pc.n_hc) {
+        for (uint j = 0u; j < pc.n_hc; j++)
+            out_buf[base + 2u * pc.n_hc + lid * pc.n_hc + j] = (lid == j) ? 1.0 : 0.0;
+    }
+}
+

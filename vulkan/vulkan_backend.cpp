@@ -46,6 +46,7 @@ struct VulkanCommandCtx {
     VkDescriptorSet ds_q8s = VK_NULL_HANDLE;  /* simple shader DS */
     VkDescriptorSet ds_q8c = VK_NULL_HANDLE;  /* complex shader DS */
     VkDescriptorSet ds_f16 = VK_NULL_HANDLE;
+    VkDescriptorSet ds_generic = VK_NULL_HANDLE;
     VkCommandBuffer cmd_rots[4] = {};
     uint32_t cmd_rot_idx = 0;
     uint32_t cmd_buf_count = 0;
@@ -303,8 +304,8 @@ static int load_spirv(const std::string &path, std::vector<uint32_t> &out) {
 }
 
 static int create_compute_pipeline(ShaderEntry &entry) {
-    VkDescriptorSetLayoutBinding bindings[3] = {};
-    for (int i = 0; i < 3; i++) {
+    VkDescriptorSetLayoutBinding bindings[5] = {};
+    for (int i = 0; i < 5; i++) {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[i].descriptorCount = 1;
@@ -312,7 +313,7 @@ static int create_compute_pipeline(ShaderEntry &entry) {
     }
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = 3; dslci.pBindings = bindings;
+    dslci.bindingCount = 5; dslci.pBindings = bindings;
     VK_CHECK_RAW(vkCreateDescriptorSetLayout(g_vk.device, &dslci, nullptr, &entry.desc_layout));
 
     VkPushConstantRange pr{};
@@ -348,6 +349,14 @@ static int load_all_shaders(void) {
         {"rms_norm_weight_rows", 12},
         {"head_rms_norm", 16},  /* n_tok + n_head + head_dim + eps */
         {"rope_tail", 44},     /* 11 x uint32 */
+        {"iq2_xxs_matmul", 16}, /* 4 x uint32: in_dim, out_dim, n_tok, in_blocks */
+        {"q2_K_matmul", 16},   /* 4 x uint32: in_dim, out_dim, n_tok, in_blocks */
+        {"attention_decode_raw", 36}, /* 9 x uint32: head params + use_sinks */
+        {"hc_weighted_sum", 12}, /* 3 x uint32: n_embd, n_hc, n_tok */
+        {"hc_expand", 12},       /* 3 x uint32: n_embd, n_hc, n_tok */
+        {"hc_split_sinkhorn", 12}, /* 3 x uint32: n_hc, n_tok, stride */
+        {"output_hc_weights", 8}, /* 2 x uint32: n_hc, n_tok */
+        {"repeat_hc", 12},        /* 3 x uint32: n_embd, n_hc, n_tok */
     };
     for (auto &l : list) {
         std::string path = std::string("vulkan/shaders/spv/") + l.name + ".spv";
@@ -412,13 +421,16 @@ static int begin_cmd(void) {
             vkResetCommandPool(g_vk.device, c.pool, 0);
             c.cmd_buf_count = 0;
             c.cmd_rot_idx = 0;
+            c.ds_f16 = VK_NULL_HANDLE;
+            c.ds_generic = VK_NULL_HANDLE;
+            for (int i = 0; i < 4; i++) c.cmd_rots[i] = VK_NULL_HANDLE;
         } else {
             c.cmd_rot_idx = (c.cmd_rot_idx + 1) % 4;
         }
     }
     /* Allocate or reuse CB */
     VkCommandBuffer &cb = c.cmd_rots[c.cmd_rot_idx];
-    if (cb == VK_NULL_HANDLE || c.cmd_buf_count == 0) {
+    if (cb == VK_NULL_HANDLE) {
         VkCommandBufferAllocateInfo cbai{};
         cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         cbai.commandPool = c.pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -684,7 +696,7 @@ int ds4_gpu_tensor_copy_f32_to_f16(ds4_gpu_tensor *dst, uint64_t doff,
 /* ---- Commands ---- */
 
 int ds4_gpu_begin_commands(void) { return begin_cmd(); }
-int ds4_gpu_flush_commands(void) { return end_and_submit(); }
+int ds4_gpu_flush_commands(void) { int r = end_and_submit(); if (!r) return 0; wait_cmd(); return begin_cmd(); }
 int ds4_gpu_end_commands(void) { return submit_and_wait(); }
 int ds4_gpu_synchronize(void) { VK_CHECK_RAW(vkDeviceWaitIdle(g_vk.device)); return 1; }
 
@@ -727,71 +739,22 @@ int ds4_gpu_cache_model_range(const void *m, uint64_t s, uint64_t off, uint64_t 
     (void)s; (void)label;
     if (!m || bytes == 0) return 0;
     if (g_vk.weight_cache.count(off)) return 1;
-
+    /* Allocate device-local memory (on APU this is also host-mappable) and copy data directly */
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = bytes;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.size = bytes + 16; /* pad for shader forward reads */
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     VmaAllocationCreateInfo aci{};
     aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo ai;
     VkBuffer buf; VmaAllocation alloc;
     if (vmaCreateBuffer(g_vk.allocator, &bci, &aci, &buf, &alloc, &ai) != VK_SUCCESS) { return 1; }
-
-    static VkCommandPool load_pool = VK_NULL_HANDLE;
-    if (load_pool == VK_NULL_HANDLE) {
-        VkCommandPoolCreateInfo cpci{};
-        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        cpci.queueFamilyIndex = g_vk.queue_family;
-        cpci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        vkCreateCommandPool(g_vk.device, &cpci, nullptr, &load_pool);
+    if (ai.pMappedData && g_vk.model_map) {
+        memcpy(ai.pMappedData, (const char*)g_vk.model_map + off, (size_t)bytes);
+        memset((char*)ai.pMappedData + bytes, 0, 16); /* zero pad */
+        vmaFlushAllocation(g_vk.allocator, alloc, 0, bytes + 16);
     }
-
-    VkBufferCreateInfo sbci{};
-    sbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    sbci.size = bytes;
-    sbci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    VmaAllocationCreateInfo saci{};
-    saci.usage = VMA_MEMORY_USAGE_AUTO;
-    saci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    VmaAllocationInfo sai;
-    VkBuffer sbuf; VmaAllocation salloc;
-    bool staged = false;
-    if (vmaCreateBuffer(g_vk.allocator, &sbci, &saci, &sbuf, &salloc, &sai) == VK_SUCCESS
-        && sai.pMappedData && g_vk.model_map) {
-        memcpy(sai.pMappedData, (const char*)g_vk.model_map + off, (size_t)bytes);
-        VkCommandBufferAllocateInfo cbai{};
-        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cbai.commandPool = load_pool;
-        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 1;
-        VkCommandBuffer cb;
-        if (vkAllocateCommandBuffers(g_vk.device, &cbai, &cb) == VK_SUCCESS) {
-            VkCommandBufferBeginInfo bi{};
-            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            if (vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS) {
-                VkBufferCopy copy{}; copy.size = bytes;
-                vkCmdCopyBuffer(cb, sbuf, buf, 1, &copy);
-                if (vkEndCommandBuffer(cb) == VK_SUCCESS) {
-                    VkFenceCreateInfo fci{}; fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-                    VkFence fence;
-                    if (vkCreateFence(g_vk.device, &fci, nullptr, &fence) == VK_SUCCESS) {
-                        VkSubmitInfo si{}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                        si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-                        if (vkQueueSubmit(g_vk.queue, 1, &si, fence) == VK_SUCCESS) {
-                            vkWaitForFences(g_vk.device, 1, &fence, VK_TRUE, UINT64_MAX);
-                            staged = true;
-                        }
-                        vkDestroyFence(g_vk.device, fence, nullptr);
-                    }
-                }
-                vkFreeCommandBuffers(g_vk.device, load_pool, 1, &cb);
-            }
-        }
-        vmaDestroyBuffer(g_vk.allocator, sbuf, salloc);
-    }
-    if (!staged) { vmaDestroyBuffer(g_vk.allocator, buf, alloc); return 1; }
     g_vk.weight_cache[off] = {buf, alloc, bytes, {}};
     return 1;
 }
@@ -1017,15 +980,13 @@ int ds4_gpu_matmul_q8_0_tensor(
     c.command_count++;
 
     /* Memory barrier: visibility for subsequent dispatches */
-    VkMemoryBarrier mb{};
-    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(c.cmd,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        0, 1, &mb, 0, nullptr, 0, nullptr);
-
+    {
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(c.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
     return 1;
 }
 
@@ -1077,7 +1038,7 @@ int ds4_gpu_matmul_f16_tensor(
     VkDeviceSize x_size = std::min<VkDeviceSize>(xbuf == obuf ? (ooff - xoff) : VK_WHOLE_SIZE, in_dim * n_tok * sizeof(float));
     VkDeviceSize w_size = std::min<VkDeviceSize>(
         wit->second.size - (wbuf_off > wit->second.size ? 0 : wbuf_off),
-        (uint64_t)out_dim * in_dim * sizeof(float));  /* f16 = 2 bytes per element but buffer holds floats */
+        (uint64_t)out_dim * in_dim * 2u);  /* F16 = 2 bytes/element */
     VkDeviceSize o_size = out_dim * n_tok * sizeof(float);
     VkDescriptorBufferInfo bufs[3] = {
         {xbuf, xoff, x_size}, {wbuf, wbuf_off, w_size}, {obuf, ooff, o_size},
@@ -1107,17 +1068,6 @@ int ds4_gpu_matmul_f16_tensor(
         }
     }
     c.command_count++;
-
-    /* Memory barrier: visibility for subsequent dispatches */
-    VkMemoryBarrier mb{};
-    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(c.cmd,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        0, 1, &mb, 0, nullptr, 0, nullptr);
-
     return 1;
 }
 
@@ -1376,18 +1326,6 @@ int ds4_gpu_attention_decode_raw_batch_heads_tensor(ds4_gpu_tensor *heads,
     return 1;
 }
 
-int ds4_gpu_attention_output_q8_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *low,
-    ds4_gpu_tensor *gt, ds4_gpu_tensor *lt, const void *mm, uint64_t ms,
-    uint64_t oa_off, uint64_t ob_off, uint64_t gd, uint64_t rank,
-    uint32_t ng, uint64_t od, const ds4_gpu_tensor *heads, uint32_t nt)
-{
-    (void)low; (void)gt; (void)lt; (void)mm; (void)ms;
-    (void)oa_off; (void)ob_off; (void)gd; (void)rank; (void)ng;
-    if (!out || !heads) return 0;
-    memcpy(out->ptr, heads->ptr, (uint64_t)nt * od * sizeof(float));
-    return 1;
-}
-
 int ds4_gpu_hc_weighted_sum_split_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *rhc,
     const ds4_gpu_tensor *split, uint32_t n_embd, uint32_t n_hc)
 {
@@ -1461,54 +1399,89 @@ int ds4_gpu_router_select_batch_tensor(ds4_gpu_tensor *selected, ds4_gpu_tensor 
 
 } /* extern "C" close CPU fallbacks */
 
-/* ---- MoE CPU implementation ---- */
-#include "ds4_gpu.h"
+/* =========================================================================
+ * GPU dispatch helpers (used by _impl_gen.cpp)
+ * ========================================================================= */
 
-/* Q2_K block dequantization */
-#define QK_KMOE 256
+/* Find GPU buffer+offset for a tensor pointer */
+static bool find_buf(const void *ptr, VkBuffer &buf, VkDeviceSize &off) {
+    auto it = g_vk.tensor_headers.find(const_cast<void*>(ptr));
+    if (it != g_vk.tensor_headers.end()) { buf = it->second->buffer; off = 0; return true; }
+    for (auto &[base, h] : g_vk.tensor_headers)
+        if (ptr >= base && (const char*)ptr < (const char*)base + (int64_t)h->bytes) {
+            buf = h->buffer; off = (const char*)ptr - (const char*)base; return true; }
+    return false;
+}
 
-extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out,
-    ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid,
-    ds4_gpu_tensor *down, const void *mm, uint64_t ms,
-    uint64_t go, uint64_t uo, uint64_t doff, uint32_t gt, uint32_t dt,
-    uint64_t geb, uint64_t grb, uint64_t deb, uint64_t drb,
-    uint32_t eid, uint32_t emd, uint32_t od,
-    const ds4_gpu_tensor *sel, const ds4_gpu_tensor *wgt,
-    uint32_t ne, uint32_t neu, float clamp, const ds4_gpu_tensor *x,
-    uint32_t li, uint32_t nt, bool *mid_f16)
-{
-    (void)gate; (void)up; (void)mid; (void)down; (void)ms;
-    (void)gt; (void)dt; (void)go; (void)uo; (void)doff;
-    (void)geb; (void)grb; (void)deb; (void)drb;
-    (void)eid; (void)emd; (void)ne; (void)li;
-    (void)mid_f16;
-    if (!out || !sel || !wgt || !x || !mm) return 0;
-    
-    int *selected = (int*)sel->ptr;
-    float *weights = (float*)wgt->ptr;
-    float *op = (float*)out->ptr;
-    const float *xp = (const float*)x->ptr;
-    uint64_t out_dim = od;
-    
-    memset(op, 0, nt * out_dim * sizeof(float));
-    
-    for (uint32_t t = 0; t < nt; t++) {
-        for (uint32_t e = 0; e < neu; e++) {
-            int expert = selected[t * neu + e];
-            float weight = weights[t * neu + e];
-            if (expert < 0) continue;
-            
-            /* Gate and Up are IQ2_XXS or Q8_0 quantized in model file.
-             * Down is Q2_K quantized.
-             * For simplicity, we read weights from model_map and use
-             * ds4.c's internal functions via the CPU path.
-             * For now, just accumulate attention-only output (no FFN).
-             */
-            /* TODO: implement proper IQ2_XXS/Q2_K dequant */
+/* Find weight cache entry for a given model offset */
+static bool find_weight(uint64_t offset, VkBuffer &buf, uint64_t &buf_off) {
+    for (auto &it : g_vk.weight_cache) {
+        if (offset >= it.first && offset < it.first + it.second.size) {
+            buf = it.second.buffer;
+            buf_off = offset - it.first;
+            return true;
         }
     }
-    
-    return 1;
+    return false;
+}
+
+/* Bind a shader and return its entry, or null if not found */
+static ShaderEntry* get_shader(const char *name) {
+    auto si = g_vk.shader_map.find(name);
+    if (si == g_vk.shader_map.end()) return nullptr;
+    return &g_vk.shaders[si->second];
+}
+
+/* Allocate or reuse a descriptor set for generic shader dispatches */
+static bool prepare_generic_ds(VkDescriptorSetLayout layout, VkDescriptorSet &ds) {
+    if (ds == VK_NULL_HANDLE) {
+        VkDescriptorSetAllocateInfo dai{};
+        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dai.descriptorPool = g_vk.desc_pool; dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &layout;
+        if (vkAllocateDescriptorSets(g_vk.device, &dai, &ds) != VK_SUCCESS) return false;
+    }
+    return true;
+}
+
+/* Set up N storage buffer descriptors for a given descriptor set */
+static void set_buf_descs(VkDescriptorSet ds, int n, VkDescriptorBufferInfo *bufs) {
+    VkWriteDescriptorSet w[8];
+    for (int i = 0; i < n && i < 8; i++) {
+        w[i] = {}; w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = ds; w[i].dstBinding = i; w[i].descriptorCount = 1;
+        w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w[i].pBufferInfo = &bufs[i];
+    }
+    vkUpdateDescriptorSets(g_vk.device, n, w, 0, nullptr);
+}
+
+/* Dispatch a simple shader with N buffers and a push constant block.
+ * shader_name: name in shader_map
+ * bufs: array of {buf, off, size} for bindings 0..N-1
+ * nb: number of buffers
+ * pc: pointer to push constants data
+ * pc_size: size in bytes
+ * grid_x, grid_y: dispatch dimensions (workgroup count)
+ * Returns true on success. */
+static bool dispatch_simple(const char *shader_name,
+    VkDescriptorBufferInfo *bufs, int nb,
+    const void *pc, uint32_t pc_size,
+    uint32_t grid_x, uint32_t grid_y)
+{
+    auto *sh = get_shader(shader_name);
+    if (!sh) return false;
+    auto &c = get_cmd_ctx();
+    vkCmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sh->pipeline);
+    if (!prepare_generic_ds(sh->desc_layout, c.ds_generic)) return false;
+    set_buf_descs(c.ds_generic, nb, bufs);
+    vkCmdBindDescriptorSets(c.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sh->layout, 0, 1, &c.ds_generic, 0, nullptr);
+    vkCmdPushConstants(c.cmd, sh->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size, pc);
+    if (grid_x > 0 && grid_y > 0) {
+        vkCmdDispatch(c.cmd, grid_x, grid_y, 1);
+    }
+    c.command_count++;
+    return true;
 }
 
 /* ---- AUTO-GENERATED CPU IMPLEMENTATIONS ---- */

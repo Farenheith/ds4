@@ -2581,7 +2581,7 @@ static void dsv4_indexer_qat_rows_inplace_cpu(float *x, uint32_t rows, uint32_t 
 
 /* Quantize a float activation into Q8_K blocks so GGUF Q2_K/IQ2_XXS expert
  * kernels can reuse the same activation for many expert rows. */
-static void ds4_quantize_row_q8_K(const float *x, block_q8_K *y, int64_t k) {
+void ds4_quantize_row_q8_K(const float *x, block_q8_K *y, int64_t k) {
     if (k % QK_K != 0) ds4_die("Q8_K quantization length is not QK_K aligned");
     const int64_t nb = k / QK_K;
 
@@ -2621,7 +2621,7 @@ static void ds4_quantize_row_q8_K(const float *x, block_q8_K *y, int64_t k) {
     }
 }
 
-static void ds4_vec_dot_q2_K_q8_K(int n, float *s, const block_q2_K *x, const block_q8_K *y) {
+void ds4_vec_dot_q2_K_q8_K(int n, float *s, const block_q2_K *x, const block_q8_K *y) {
     const int nb = n / QK_K;
 
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
@@ -2843,7 +2843,7 @@ static void ds4_vec_dot_q4_K_q8_K(int n, float *s, const block_q4_K *x, const bl
 #endif
 }
 
-static DS4_MAYBE_UNUSED void ds4_vec_dot_iq2_xxs_q8_K(int n, float *s, const block_iq2_xxs *x, const block_q8_K *y) {
+void ds4_vec_dot_iq2_xxs_q8_K(int n, float *s, const block_iq2_xxs *x, const block_q8_K *y) {
     const int nb = n / QK_K;
 
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
@@ -16990,7 +16990,7 @@ static bool metal_graph_encode_token_raw_swa(
         ds4_gpu_tensor *tmp = g->cur_hc;
         g->cur_hc = g->after_ffn_hc;
         g->after_ffn_hc = tmp;
-        if (ok && allow_split_flush && split_after_layers != 0 && il + 1u == split_after_layers) {
+        if (ok && allow_split_flush && split_after_layers != 0 && (il + 1u) % split_after_layers == 0) {
             ok = ds4_gpu_flush_commands() != 0;
         }
     }
