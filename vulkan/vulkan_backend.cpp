@@ -238,6 +238,8 @@ static int create_logical_device(void) {
     VkPhysicalDeviceVulkan12Features f12{};
     f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     f12.shaderFloat16 = VK_TRUE; f12.shaderInt8 = VK_TRUE;
+    f12.storageBuffer8BitAccess = VK_TRUE;
+    f12.uniformAndStorageBuffer8BitAccess = VK_TRUE;
     f12.shaderBufferInt64Atomics = VK_TRUE;
     f12.shaderSharedInt64Atomics = VK_TRUE;
     f12.hostQueryReset = VK_TRUE; f12.timelineSemaphore = VK_TRUE;
