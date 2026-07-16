@@ -347,6 +347,7 @@ static int load_all_shaders(void) {
         {"matmul_q8_0_simple", 12}, /* 3 x uint32: in_dim, out_dim, blocks */
         {"matmul_f16", 12},   /* 3 x uint32 */
         {"rms_norm_weight_rows", 12},
+        {"mac_f32", 8},         /* uint count; float weight */
         {"head_rms_norm", 16},  /* n_tok + n_head + head_dim + eps */
         {"rope_tail", 44},     /* 11 x uint32 */
         {"iq2_xxs_matmul", 16}, /* 4 x uint32: in_dim, out_dim, n_tok, in_blocks */
@@ -1342,6 +1343,14 @@ static bool dispatch_simple(const char *shader_name,
         vkCmdDispatch(c.cmd, grid_x, grid_y, 1);
     }
     c.command_count++;
+    /* Memory barrier for subsequent reads */
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(c.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
     return true;
 }
 
