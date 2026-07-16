@@ -470,7 +470,7 @@ int ds4_gpu_attention_output_low_q8_tensor(ds4_gpu_tensor *low,
     const void *mm, uint64_t ms, uint64_t out_a_offset, uint64_t group_dim,
     uint64_t rank, uint32_t n_groups, const ds4_gpu_tensor *heads)
 {
-    if (!low || !heads || !mm) return 0;
+    if (!low || !heads || !mm) return 0; sync_gpu();
     uint64_t low_dim = (uint64_t)n_groups * rank;
     uint64_t blocks_a = (group_dim + 31) / 32; /* Q8_0 blocks per row */
 
@@ -699,7 +699,7 @@ int ds4_gpu_kv_fp8_store_raw_tensor(ds4_gpu_tensor *kv, ds4_gpu_tensor *raw_cach
 {
     (void)n_rot;
     if (!kv || !raw_cache) return 0;
-    /* Simple copy to raw cache */
+    sync_gpu();
     float *dst = (float*)raw_cache->ptr + (uint64_t)row * head_dim;
     const float *src = (const float*)kv->ptr;
     memcpy(dst, src, (uint64_t)head_dim * sizeof(float));
@@ -711,6 +711,8 @@ int ds4_gpu_store_raw_kv_tensor(ds4_gpu_tensor *raw_cache, const ds4_gpu_tensor 
 {
     (void)raw_cap;
     if (!raw_cache || !kv) return 0;
+    /* Sync GPU before reading kv (GPU-computed) then CPU copy to cache */
+    sync_gpu();
     float *dst = (float*)raw_cache->ptr + (uint64_t)row * head_dim;
     const float *src = (const float*)kv->ptr;
     memcpy(dst, src, (uint64_t)head_dim * sizeof(float));
@@ -733,12 +735,11 @@ int ds4_gpu_compressor_update_tensor(const ds4_gpu_tensor *kv_cur, const ds4_gpu
     (void)freq_base; (void)freq_scale; (void)ext_factor; (void)attn_factor;
     (void)beta_fast; (void)beta_slow; (void)rms_eps;
     if (!kv_cur || !sc_cur || !comp_cache) return 0;
-    /* Simple store: copy current kv/sc into compressed cache row */
+    sync_gpu();
     float *dst_kv = (float*)comp_cache->ptr;
     const float *src_kv = (const float*)kv_cur->ptr;
     const float *src_sc = (const float*)sc_cur->ptr;
     memcpy(dst_kv + (uint64_t)comp_row * head_dim, src_kv, (uint64_t)head_dim * sizeof(float));
-    /* Store score gate (first head_dim elements) */
     memcpy(dst_kv + (uint64_t)(comp_row + 1) * head_dim, src_sc, (uint64_t)head_dim * sizeof(float));
     return 1;
 }
@@ -767,8 +768,7 @@ int ds4_gpu_compressor_prefill_tensor(ds4_gpu_tensor *comp_cache, ds4_gpu_tensor
     (void)ratio; (void)pos0; (void)n_rot; (void)n_ctx_orig; (void)quantize_fp8;
     (void)freq_base; (void)freq_scale; (void)ext_factor; (void)attn_factor;
     (void)beta_fast; (void)beta_slow; (void)rms_eps;
-    if (!comp_cache || !kv || !sc) return 0;
-    /* Store first token's KV into compressed cache */
+    if (!comp_cache || !kv || !sc) return 0; sync_gpu();
     memcpy(comp_cache->ptr, kv->ptr, (uint64_t)head_dim * sizeof(float));
     return 1;
 }
@@ -785,7 +785,7 @@ int ds4_gpu_compressor_prefill_ratio4_replay_tensor(ds4_gpu_tensor *comp_cache,
     (void)pos0; (void)n_rot; (void)n_ctx_orig; (void)quantize_fp8;
     (void)freq_base; (void)freq_scale; (void)ext_factor; (void)attn_factor;
     (void)beta_fast; (void)beta_slow; (void)rms_eps;
-    if (!comp_cache || !kv || !sc) return 0;
+    if (!comp_cache || !kv || !sc) return 0; sync_gpu();
     memcpy(comp_cache->ptr, kv->ptr, (uint64_t)head_dim * n_tokens * sizeof(float));
     return 1;
 }
@@ -816,6 +816,8 @@ int ds4_gpu_router_select_tensor(ds4_gpu_tensor *selected, ds4_gpu_tensor *weigh
     (void)n_expert_groups; (void)n_group_used; (void)has_bias; (void)hash_mode;
     /* Simple CPU fallback: pick first n_expert_used experts */
     if (!selected || !weights || !probs || !logits) return 0;
+    /* Sync GPU before reading logits (GPU router matmul) */
+    sync_gpu();
     const float *lp = (const float*)logits->ptr;
     int *sel = (int*)selected->ptr;
     float *wp = (float*)weights->ptr;
@@ -1113,6 +1115,8 @@ int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate,
 {
     (void)experts; (void)ms; (void)n_total_expert; (void)layer_index;
     if (!out || !gate || !up || !mid || !mm || !selected || !weights || !x) return 0;
+    /* Sync GPU before reading x, selected, weights */
+    sync_gpu();
 
     const int *sel = (const int *)selected->ptr;
     const float *wp = (const float *)weights->ptr;
@@ -1201,6 +1205,8 @@ extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out,
 {
     (void)ms; (void)li; (void)mid_f16; (void)gate; (void)up; (void)mid; (void)down;
     if (!out || !mm || !sel || !wgt || !x) return 0;
+    /* Sync GPU before reading x, sel, wgt */
+    sync_gpu();
 
     const int *selected = (const int*)sel->ptr;
     const float *weights = (const float*)wgt->ptr;

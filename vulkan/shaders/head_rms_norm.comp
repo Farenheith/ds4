@@ -1,6 +1,7 @@
 #version 460 core
 /* head_rms_norm_tensor: per-head RMS norm on x[n_tok][n_head][head_dim]
  * x[t][h][i] = x[t][h][i] / sqrt(mean(x^2) + eps) for each head
+ * Workgroup per (token, head) pair. 256 threads cooperatively reduce sum(x^2).
  */
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) buffer XBuf { float x_buf[]; };
@@ -17,8 +18,13 @@ void main() {
     double sum = 0.0;
     for (uint i = lid; i < pc.head_dim; i += 256u)
         sum += double(x_buf[off + i]) * double(x_buf[off + i]);
-    float mean = float(sum / double(pc.head_dim));
-    float rcp = inversesqrt(mean + pc.eps);
+    ssum[lid] = float(sum);
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (lid < s) ssum[lid] += ssum[lid + s];
+        barrier();
+    }
+    float rcp = inversesqrt(ssum[0] / float(pc.head_dim) + pc.eps);
     for (uint i = lid; i < pc.head_dim; i += 256u)
         x_buf[off + i] *= rcp;
 }
