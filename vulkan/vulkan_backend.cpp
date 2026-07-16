@@ -861,27 +861,7 @@ int ds4_gpu_rms_norm_weight_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
     return 1;
 }
 
-int ds4_gpu_swiglu_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *gate,
-                           const ds4_gpu_tensor *up, uint32_t n, float clamp, float weight) {
-    if (!out || !gate || !up) return 0;
-    float *op = (float*)out->ptr;
-    const float *gp = (const float*)gate->ptr;
-    const float *up_ = (const float*)up->ptr;
-    for (uint32_t i = 0; i < n; i++) {
-        float g = gp[i]; float u = up_[i] * weight;
-        float silu = g / (1.0f + expf(-g));
-        if (clamp > 0.0f) { if (silu > clamp) silu = clamp; if (silu < -clamp) silu = -clamp; }
-        op[i] = silu * u;
-    }
-    return 1;
-}
-
-int ds4_gpu_add_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b, uint32_t n) {
-    if (!out || !a || !b) return 0;
-    float *op = (float*)out->ptr; const float *ap = (const float*)a->ptr; const float *bp = (const float*)b->ptr;
-    for (uint32_t i = 0; i < n; i++) op[i] = ap[i] + bp[i];
-    return 1;
-}
+/* swiglu and add now dispatched via GPU (see GPU dispatch wrappers below) */
 
 /* =========================================================================
  * Vulkan Compute Dispatch: matmul_q8_0
@@ -1482,6 +1462,40 @@ static bool dispatch_simple(const char *shader_name,
     }
     c.command_count++;
     return true;
+}
+
+/* ---- GPU dispatch wrappers ---- */
+
+int ds4_gpu_swiglu_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *gate,
+                           const ds4_gpu_tensor *up, uint32_t n, float clamp, float weight) {
+    if (!out || !gate || !up) return 0;
+    VkBuffer gbuf, ubuf, obuf; VkDeviceSize goff, uoff, ooff;
+    if (!find_buf(gate->ptr, gbuf, goff)) return 0;
+    if (!find_buf(up->ptr, ubuf, uoff)) return 0;
+    if (!find_buf(out->ptr, obuf, ooff)) return 0;
+    VkDescriptorBufferInfo bufs[3] = {
+        {gbuf, goff, (VkDeviceSize)n * sizeof(float)},
+        {ubuf, uoff, (VkDeviceSize)n * sizeof(float)},
+        {obuf, ooff, (VkDeviceSize)n * sizeof(float)},
+    };
+    struct { uint32_t n; float clamp, weight; } pc = { n, clamp, weight };
+    if (!dispatch_simple("swiglu", bufs, 3, &pc, sizeof(pc), (n + 255) / 256, 1)) return 0;
+    return 1;
+}
+
+int ds4_gpu_add_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b, uint32_t n) {
+    if (!out || !a || !b) return 0;
+    VkBuffer abuf, bbuf, obuf; VkDeviceSize aoff, boff, ooff;
+    if (!find_buf(a->ptr, abuf, aoff)) return 0;
+    if (!find_buf(b->ptr, bbuf, boff)) return 0;
+    if (!find_buf(out->ptr, obuf, ooff)) return 0;
+    VkDescriptorBufferInfo bufs[3] = {
+        {abuf, aoff, (VkDeviceSize)n * sizeof(float)},
+        {bbuf, boff, (VkDeviceSize)n * sizeof(float)},
+        {obuf, ooff, (VkDeviceSize)n * sizeof(float)},
+    };
+    if (!dispatch_simple("add_f32", bufs, 3, &n, sizeof(n), (n + 255) / 256, 1)) return 0;
+    return 1;
 }
 
 /* ---- AUTO-GENERATED CPU IMPLEMENTATIONS ---- */
