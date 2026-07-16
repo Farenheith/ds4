@@ -419,6 +419,7 @@ static int begin_cmd(void) {
         c.cmd_buf_count++;
         if (c.cmd_buf_count >= 4) {
             vkResetCommandPool(g_vk.device, c.pool, 0);
+            vkResetDescriptorPool(g_vk.device, g_vk.desc_pool, 0);
             c.cmd_buf_count = 0;
             c.cmd_rot_idx = 0;
             c.ds_f16 = VK_NULL_HANDLE;
@@ -971,15 +972,13 @@ int ds4_gpu_matmul_f16_tensor(
     VkBuffer wbuf = wit->second.buffer;
     uint64_t wbuf_off = weight_offset - wit->first;
     const bool is_decode = (n_tok == 1);
-    /* Per-dispatch descriptor set (fresh each call) */
-    VkDescriptorSet &ds = c.ds_f16;
-    if (ds == VK_NULL_HANDLE) {
-        VkDescriptorSetAllocateInfo dai{};
-        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        dai.descriptorPool = g_vk.desc_pool; dai.descriptorSetCount = 1;
-        dai.pSetLayouts = &sh.desc_layout;
-        if (vkAllocateDescriptorSets(g_vk.device, &dai, &ds) != VK_SUCCESS) return 0;
-    }
+    /* Always allocate fresh DS — no caching */
+    VkDescriptorSetAllocateInfo dai{};
+    dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dai.descriptorPool = g_vk.desc_pool; dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &sh.desc_layout;
+    VkDescriptorSet ds;
+    if (vkAllocateDescriptorSets(g_vk.device, &dai, &ds) != VK_SUCCESS) return 0;
     VkDeviceSize x_size = std::min<VkDeviceSize>(xbuf == obuf ? (ooff - xoff) : VK_WHOLE_SIZE, in_dim * n_tok * sizeof(float));
     VkDeviceSize w_size = std::min<VkDeviceSize>(
         wit->second.size - (wbuf_off > wit->second.size ? 0 : wbuf_off),
@@ -1292,13 +1291,15 @@ static ShaderEntry* get_shader(const char *name) {
     return &g_vk.shaders[si->second];
 }
 
-/* Allocate or reuse a descriptor set for generic shader dispatches */
+/* Always allocate fresh DS per dispatch — no caching */
 static bool prepare_generic_ds(VkDescriptorSetLayout layout, VkDescriptorSet &ds) {
-    if (ds == VK_NULL_HANDLE) {
-        VkDescriptorSetAllocateInfo dai{};
-        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        dai.descriptorPool = g_vk.desc_pool; dai.descriptorSetCount = 1;
-        dai.pSetLayouts = &layout;
+    VkDescriptorSetAllocateInfo dai{};
+    dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dai.descriptorPool = g_vk.desc_pool; dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &layout;
+    VkResult r = vkAllocateDescriptorSets(g_vk.device, &dai, &ds);
+    if (r != VK_SUCCESS) {
+        vkResetDescriptorPool(g_vk.device, g_vk.desc_pool, 0);
         if (vkAllocateDescriptorSets(g_vk.device, &dai, &ds) != VK_SUCCESS) return false;
     }
     return true;
