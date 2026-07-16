@@ -470,29 +470,24 @@ int ds4_gpu_attention_output_low_q8_tensor(ds4_gpu_tensor *low,
     const void *mm, uint64_t ms, uint64_t out_a_offset, uint64_t group_dim,
     uint64_t rank, uint32_t n_groups, const ds4_gpu_tensor *heads)
 {
-    if (!low || !heads || !mm) return 0; sync_gpu();
+    (void)ms;
+    if (!low || !heads || !mm) return 0;
     uint64_t low_dim = (uint64_t)n_groups * rank;
-    uint64_t blocks_a = (group_dim + 31) / 32; /* Q8_0 blocks per row */
-
-    /* Validate */
-    if (heads->bytes < (uint64_t)n_groups * group_dim * sizeof(float) ||
-        low->bytes < low_dim * sizeof(float) ||
-        out_a_offset + low_dim * blocks_a * 34 > ms) return 0;
-
-    const uint8_t *w = (const uint8_t *)mm + out_a_offset;
-    const float *hp = (const float *)heads->ptr;
-    float *lp = (float *)low->ptr;
-
-    /* For each group g: compute low[g*rank + r] = sum heads[g*group_dim + i] * W_a[g*rank + r][i] */
-    for (uint32_t g = 0; g < n_groups; g++) {
-        const float *h_slice = hp + (uint64_t)g * group_dim;
-        for (uint64_t r = 0; r < rank; r++) {
-            uint64_t row_idx = (uint64_t)g * rank + r;
-            const uint8_t *wr = w + row_idx * blocks_a * 34;
-            lp[row_idx] = moe_dot_q8_0_blocks(wr, h_slice, blocks_a);
-        }
-    }
-    return 1;
+    uint64_t blocks_a = (group_dim + 31) / 32;
+    VkBuffer hbuf, lbuf; VkDeviceSize hoff, loff;
+    if (!find_buf(heads->ptr, hbuf, hoff)) return 0;
+    if (!find_buf(low->ptr, lbuf, loff)) return 0;
+    VkBuffer wbuf; uint64_t woff;
+    if (!find_weight(out_a_offset, wbuf, woff)) return 0;
+    VkDescriptorBufferInfo bufs[3] = {
+        {hbuf, hoff, (VkDeviceSize)n_groups * group_dim * sizeof(float)},
+        {wbuf, (VkDeviceSize)woff, VK_WHOLE_SIZE},
+        {lbuf, loff, low_dim * sizeof(float)},
+    };
+    struct { uint32_t n_groups, rank, group_dim, blocks_a, n_tok; } pc = {
+        n_groups, (uint32_t)rank, (uint32_t)group_dim, (uint32_t)blocks_a, 1
+    };
+    return dispatch_simple("grouped_q8_0", bufs, 3, &pc, sizeof(pc), (uint32_t)low_dim, 1) ? 1 : 0;
 }
 
 /* ----------------------------------------------------------------------- */
@@ -506,40 +501,18 @@ int ds4_gpu_attention_output_q8_batch_tensor(ds4_gpu_tensor *out,
     uint64_t gd, uint64_t rank, uint32_t ng, uint64_t od,
     const ds4_gpu_tensor *heads, uint32_t nt)
 {
-    (void)gt; (void)lt;
+    (void)gt; (void)lt; (void)ms;
     if (!out || !low || !heads || !mm) return 0;
     uint64_t low_dim = (uint64_t)ng * rank;
     uint64_t blocks_a = (gd + 31) / 32;
     uint64_t blocks_b = (low_dim + 31) / 32;
 
-    /* Stage A: heads → low (for each token, each group) */
-    const uint8_t *wa = (const uint8_t *)mm + oa_off;
-    const float *hp = (const float *)heads->ptr;
-    float *lp = (float *)low->ptr;
-    for (uint32_t t = 0; t < nt; t++) {
-        const float *ht = hp + (uint64_t)t * (uint64_t)ng * gd;
-        float *ltok = lp + (uint64_t)t * low_dim;
-        for (uint32_t g = 0; g < ng; g++) {
-            const float *hg = ht + (uint64_t)g * gd;
-            for (uint64_t r = 0; r < rank; r++) {
-                uint64_t row = (uint64_t)g * rank + r;
-                const uint8_t *wr = wa + row * blocks_a * 34;
-                ltok[row] = moe_dot_q8_0_blocks(wr, hg, blocks_a);
-            }
-        }
-    }
+    /* Stage A: heads → low (grouped Q8_0 matmul via grouped_q8_0 shader, per token) */
+    if (!ds4_gpu_attention_output_low_q8_tensor(low, mm, ms, oa_off, gd, rank, ng, heads)) return 0;
 
     /* Stage B: low → out (standard Q8_0 matmul) */
-    const uint8_t *wb = (const uint8_t *)mm + ob_off;
-    float *op = (float *)out->ptr;
-    for (uint32_t t = 0; t < nt; t++) {
-        const float *ltok = lp + (uint64_t)t * low_dim;
-        float *otok = op + (uint64_t)t * od;
-        for (uint64_t row = 0; row < od; row++) {
-            const uint8_t *wr = wb + row * blocks_b * 34;
-            otok[row] = moe_dot_q8_0_blocks(wr, ltok, blocks_b);
-        }
-    }
+    if (!ds4_gpu_matmul_q8_0_tensor(out, mm, ms, ob_off, low_dim, od, low, nt)) return 0;
+
     return 1;
 }
 
@@ -580,16 +553,22 @@ int ds4_gpu_hc_expand_split_half_tensor(ds4_gpu_tensor *out_hc,
     const ds4_gpu_tensor *split, uint32_t n_embd, uint32_t n_hc)
 {
     if (!out_hc || !block_out_h || !residual_hc || !split) return 0;
-    float *o = (float*)out_hc->ptr;
-    const float *bo = (const float*)block_out_h->ptr;
-    const float *rh = (const float*)residual_hc->ptr;
-    const float *sp = (const float*)split->ptr;
-    for (uint32_t h = 0; h < n_hc; h++) {
-        float w = sp[n_hc + h];
-        for (uint32_t i = 0; i < n_embd; i++)
-            o[h * n_embd + i] = w * bo[i] + rh[h * n_embd + i];
-    }
-    return 1;
+    uint32_t n_tok = 1;
+    VkBuffer bb, rb, sb, ob; VkDeviceSize bof, rof, sof, oof;
+    if (!find_buf(block_out_h->ptr, bb, bof)) return 0;
+    if (!find_buf(residual_hc->ptr, rb, rof)) return 0;
+    if (!find_buf(split->ptr, sb, sof)) return 0;
+    if (!find_buf(out_hc->ptr, ob, oof)) return 0;
+    VkDescriptorBufferInfo bufs[4] = {
+        {bb, bof, (VkDeviceSize)n_embd * sizeof(float)},
+        {rb, rof, (VkDeviceSize)n_embd * n_hc * sizeof(float)},
+        {sb, sof, (VkDeviceSize)n_hc * sizeof(float)},
+        {ob, oof, (VkDeviceSize)n_embd * n_hc * sizeof(float)},
+    };
+    struct { uint32_t n_embd, n_hc, n_tok; } pc = {n_embd, n_hc, n_tok};
+    uint32_t total = n_embd * n_hc;
+    uint32_t gx = (total + 255) / 256;
+    return dispatch_simple("hc_expand", bufs, 4, &pc, sizeof(pc), gx, n_tok) ? 1 : 0;
 }
 
 /* hc_expand_add_split: out_hc[h][i] = split[n_hc + h] * (block_out[i] + block_add[i]) + residual_hc[h][i] */
@@ -599,17 +578,24 @@ int ds4_gpu_hc_expand_add_split_tensor(ds4_gpu_tensor *out_hc,
     uint32_t n_embd, uint32_t n_hc)
 {
     if (!out_hc || !block_out || !block_add || !residual_hc || !split) return 0;
-    float *o = (float*)out_hc->ptr;
-    const float *bo = (const float*)block_out->ptr;
-    const float *ba = (const float*)block_add->ptr;
-    const float *rh = (const float*)residual_hc->ptr;
-    const float *sp = (const float*)split->ptr;
-    for (uint32_t h = 0; h < n_hc; h++) {
-        float w = sp[n_hc + h];
-        for (uint32_t i = 0; i < n_embd; i++)
-            o[h * n_embd + i] = w * (bo[i] + ba[i]) + rh[h * n_embd + i];
-    }
-    return 1;
+    uint32_t n_tok = 1;
+    VkBuffer bb, ab, rb, sb, ob; VkDeviceSize bof, aof, rof, sof, oof;
+    if (!find_buf(block_out->ptr, bb, bof)) return 0;
+    if (!find_buf(block_add->ptr, ab, aof)) return 0;
+    if (!find_buf(residual_hc->ptr, rb, rof)) return 0;
+    if (!find_buf(split->ptr, sb, sof)) return 0;
+    if (!find_buf(out_hc->ptr, ob, oof)) return 0;
+    VkDescriptorBufferInfo bufs[5] = {
+        {bb, bof, (VkDeviceSize)n_embd * n_tok * sizeof(float)},
+        {ab, aof, (VkDeviceSize)n_embd * n_tok * sizeof(float)},
+        {rb, rof, (VkDeviceSize)n_embd * n_hc * n_tok * sizeof(float)},
+        {sb, sof, (VkDeviceSize)n_hc * n_tok * sizeof(float)},
+        {ob, oof, (VkDeviceSize)n_embd * n_hc * n_tok * sizeof(float)},
+    };
+    struct { uint32_t n_embd, n_hc, n_tok; } pc = {n_embd, n_hc, n_tok};
+    uint32_t total = n_embd * n_hc;
+    uint32_t gx = (total + 255) / 256;
+    return dispatch_simple("hc_expand_add", bufs, 5, &pc, sizeof(pc), gx, n_tok) ? 1 : 0;
 }
 
 /* hc_expand_add_split_half_add: out_hc[h][i] = split[n_hc + h] * (block_out[i] + block_add_h[i]) + residual_hc[h][i]
@@ -620,17 +606,24 @@ int ds4_gpu_hc_expand_add_split_half_add_tensor(ds4_gpu_tensor *out_hc,
     uint32_t n_embd, uint32_t n_hc)
 {
     if (!out_hc || !block_out || !block_add_h || !residual_hc || !split) return 0;
-    float *o = (float*)out_hc->ptr;
-    const float *bo = (const float*)block_out->ptr;
-    const float *ba = (const float*)block_add_h->ptr;
-    const float *rh = (const float*)residual_hc->ptr;
-    const float *sp = (const float*)split->ptr;
-    for (uint32_t h = 0; h < n_hc; h++) {
-        float w = sp[n_hc + h];
-        for (uint32_t i = 0; i < n_embd; i++)
-            o[h * n_embd + i] = w * (bo[i] + ba[i]) + rh[h * n_embd + i];
-    }
-    return 1;
+    uint32_t n_tok = 1;
+    VkBuffer bb, ab, rb, sb, ob; VkDeviceSize bof, aof, rof, sof, oof;
+    if (!find_buf(block_out->ptr, bb, bof)) return 0;
+    if (!find_buf(block_add_h->ptr, ab, aof)) return 0;
+    if (!find_buf(residual_hc->ptr, rb, rof)) return 0;
+    if (!find_buf(split->ptr, sb, sof)) return 0;
+    if (!find_buf(out_hc->ptr, ob, oof)) return 0;
+    VkDescriptorBufferInfo bufs[5] = {
+        {bb, bof, (VkDeviceSize)n_embd * n_tok * sizeof(float)},
+        {ab, aof, (VkDeviceSize)n_embd * n_tok * sizeof(float)},
+        {rb, rof, (VkDeviceSize)n_embd * n_hc * n_tok * sizeof(float)},
+        {sb, sof, (VkDeviceSize)n_hc * n_tok * sizeof(float)},
+        {ob, oof, (VkDeviceSize)n_embd * n_hc * n_tok * sizeof(float)},
+    };
+    struct { uint32_t n_embd, n_hc, n_tok; } pc = {n_embd, n_hc, n_tok};
+    uint32_t total = n_embd * n_hc;
+    uint32_t gx = (total + 255) / 256;
+    return dispatch_simple("hc_expand_add", bufs, 5, &pc, sizeof(pc), gx, n_tok) ? 1 : 0;
 }
 
 /* ----------------------------------------------------------------------- */

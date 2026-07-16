@@ -350,6 +350,8 @@ static int load_all_shaders(void) {
         {"matmul_f16", 12},   /* 3 x uint32 */
         {"rms_norm_weight_rows", 12},
         {"mac_f32", 8},         /* uint count; float weight */
+        {"hc_expand_add", 12}, /* uint n_embd, n_hc, n_tok */
+        {"grouped_q8_0", 20},  /* uint n_groups, rank, group_dim, blocks_a, n_tok */
         {"head_rms_norm", 16},  /* n_tok + n_head + head_dim + eps */
         {"rope_tail", 44},     /* 11 x uint32 */
         {"iq2_xxs_matmul", 16}, /* 4 x uint32: in_dim, out_dim, n_tok, in_blocks */

@@ -1,0 +1,69 @@
+#version 460 core
+/* grouped_q8_0_matmul: for each group g, low[g*rank+r] = sum heads[g*gd+i] * W[g*rank+r][i]
+ * Grid: (n_groups * rank) workgroups, each has 1 thread (local_size=1).
+ * Q8_0 blocks: 34 bytes each (fp16 scale + int8 qs[32]).
+ * W is indexed as w_buf[ROW * BLOCKS_PER_ROW * 8.5 → uint].
+ * w_buf[] is uint[n], each block = 34 bytes = 8.5 uint = tricky.
+ * Instead, read as raw buffer with uint and byte manipulation.
+ */
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer HeadsBuf { float heads[]; };
+layout(set = 0, binding = 1) buffer WBuf     { uint   w[]; };
+layout(set = 0, binding = 2) buffer LowBuf   { float low[]; };
+layout(push_constant) uniform PC {
+    uint n_groups; uint rank; uint group_dim; uint blocks_a; uint n_tok;
+} pc;
+
+uint i8(uint word, uint byte) {
+    uint s = word >> (byte * 8u);
+    uint r = s & 0xFFu;
+    return r < 128u ? r : r - 256u;
+}
+
+float f16tof32(uint h) {
+    uint s = h & 0x8000u; uint e = (h >> 10) & 0x1fu; uint m = h & 0x3ffu;
+    if (e == 0u) { if (m == 0u) return s != 0u ? -0.0 : 0.0; return (s != 0u ? -1.0 : 1.0) * float(m) * (1.0 / 16384.0 / 1024.0); }
+    if (e == 31u) { return m == 0u ? (s != 0u ? -1.0/0.0 : 1.0/0.0) : 0.0/0.0; }
+    float fm = 1.0 + float(m) / 1024.0; int exp = int(e) - 15;
+    return (s != 0u ? -1.0 : 1.0) * fm * exp2(float(exp));
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint g = row / pc.rank;
+    uint r = row % pc.rank;
+    if (g >= pc.n_groups || tok >= pc.n_tok) return;
+    uint h_off = tok * pc.n_groups * pc.group_dim + g * pc.group_dim;
+    uint l_off = tok * pc.n_groups * pc.rank;
+    double acc = 0.0;
+    for (uint b = 0u; b < pc.blocks_a; b++) {
+        /* Each Q8_0 block: 2 bytes fp16 scale + 32 bytes int8 qs = 34 bytes.
+         * Read 34 bytes from w[row * blocks_a * 34 + b * 34] via uint reads.
+         * Aligned read: read 9 uint (36 bytes), only use bytes 0-33. */
+        uint blk_base = (row * pc.blocks_a + b) * 34u;
+        uint w0 = w[blk_base / 4u];
+        uint w1 = w[blk_base / 4u + 1u];
+        uint w2 = w[blk_base / 4u + 2u];
+        /* d = uint16 at blk_base, little-endian */
+        uint hi = (blk_base & 3u) == 0u ? (w0 >> 16u) : w1;
+        uint lo = (blk_base & 3u) == 0u ? (w0 & 0xFFFFu) : (w0 >> ((blk_base & 3u) * 8u));
+        uint f16_raw = (lo & 0xFFFFu) | ((hi & 0xFFFFu) << 16u);
+        /* Actually d is only 16 bits. Compute d from first uint16 at blk_base. */
+        uint blk_off = blk_base & 3u; /* 0..3 byte offset within uint */
+        uint dword = w[blk_base / 4u];
+        uint d_raw = (dword >> (blk_off * 8u)) & 0xFFFFu;
+        float d = f16tof32(d_raw);
+        float x_base = float(g * pc.group_dim + b * 32u);
+        for (uint j = 0u; j < 4u; j++) {
+            uint qword = w[(blk_base + 2u + j * 4u) / 4u];
+            uint q_off = (blk_base + 2u + j * 4u) & 3u;
+            uint wval = qword >> (q_off * 8u);
+            for (uint k = 0u; k < 4u && (b * 32u + j * 4u + k) < pc.group_dim; k++) {
+                int q = int(i8(wval, k));
+                acc += double(d * float(q) * heads[h_off + b * 32u + j * 4u + k]);
+            }
+        }
+    }
+    low[l_off + row] = float(acc);
+}
