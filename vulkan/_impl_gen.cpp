@@ -1176,53 +1176,59 @@ extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out,
     uint32_t ne, uint32_t neu, float clamp, const ds4_gpu_tensor *x,
     uint32_t li, uint32_t nt, bool *mid_f16)
 {
-    (void)ms; (void)li; (void)mid_f16; (void)gate; (void)up; (void)mid; (void)down;
+    (void)ms; (void)li; (void)mid_f16; (void)down;
+    (void)grb; (void)drb; (void)ne;
     if (!out || !mm || !sel || !wgt || !x) return 0;
+    if (!gate || !up || !mid) return 0;
 
     const int *selected = (const int*)sel->ptr;
     const float *weights = (const float*)wgt->ptr;
-    const float *xp = (const float*)x->ptr;
-    float *op = (float*)out->ptr;
-    uint64_t expert_in_dim = eid;
-    uint64_t expert_mid_dim = emd;
 
-    memset(op, 0, (uint64_t)nt * od * sizeof(float));
+    /* Zero output via fill_f32 */
+    VkBuffer obuf; VkDeviceSize ooff;
+    if (!find_buf(out->ptr, obuf, ooff)) return 0;
+    VkDescriptorBufferInfo zb[1] = {{obuf, ooff, (VkDeviceSize)nt * od * sizeof(float)}};
+    uint32_t zero = 0;
+    dispatch_simple("fill_f32", zb, 1, &zero, sizeof(zero), (nt * od + 255) / 256, 1);
 
-    const uint8_t *gate_base = (const uint8_t *)mm + go;
-    const uint8_t *up_base = (const uint8_t *)mm + uo;
-    const uint8_t *down_base = (const uint8_t *)mm + doff;
+    const char *gate_shader = (gt == 16) ? "iq2_xxs_matmul" : "matmul_q8_0";
+    const char *down_shader = (dt == 10) ? "q2_K_matmul" : "matmul_q8_0";
 
     for (uint32_t t = 0; t < nt; t++) {
-        const float *xt = xp + (uint64_t)t * expert_in_dim;
+        /* Slice input for this token */
+        ds4_gpu_tensor xt_slice = *x;
+        xt_slice.ptr = (char*)x->ptr + (uint64_t)t * eid * sizeof(float);
+
         for (uint32_t e = 0; e < neu; e++) {
             int expert_idx = selected[t * neu + e];
             float weight = weights[t * neu + e];
             if (expert_idx < 0) continue;
 
-            /* Gate and up */
-            float gv[2048], uv[2048];
-            for (uint32_t row = 0; row < (uint32_t)expert_mid_dim; row++) {
-                const uint8_t *gr = gate_base + (uint64_t)expert_idx * geb + (uint64_t)row * grb;
-                const uint8_t *ur = up_base + (uint64_t)expert_idx * geb + (uint64_t)row * grb;
-                gv[row] = gt == 16 ? moe_dot_iq2_xxs(gr, xt, (uint32_t)expert_in_dim) : moe_dot_q8_0(gr, xt, (uint32_t)expert_in_dim);
-                uv[row] = gt == 16 ? moe_dot_iq2_xxs(ur, xt, (uint32_t)expert_in_dim) : moe_dot_q8_0(ur, xt, (uint32_t)expert_in_dim);
-            }
+            uint64_t gate_off = go + (uint64_t)expert_idx * geb;
+            uint64_t up_off = uo + (uint64_t)expert_idx * geb;
+            uint64_t down_off = doff + (uint64_t)expert_idx * deb;
 
-            /* SiLU */
-            float mv[2048];
-            for (uint32_t i = 0; i < (uint32_t)expert_mid_dim; i++) {
-                float sg = gv[i];
-                float silu = sg / (1.0f + expf(-sg));
-                if (clamp > 0.0f) { if (silu > clamp) silu = clamp; if (silu < -clamp) silu = -clamp; }
-                mv[i] = silu * uv[i];
-            }
-
-            /* Down */
-            float *ot = op + (uint64_t)t * od;
-            for (uint32_t row = 0; row < (uint32_t)od; row++) {
-                const uint8_t *dr = down_base + (uint64_t)expert_idx * deb + (uint64_t)row * drb;
-                ot[row] += weight * (dt == 10 ? moe_dot_q2_k(dr, mv, (uint32_t)expert_mid_dim) : moe_dot_q8_0(dr, mv, (uint32_t)expert_mid_dim));
-            }
+            /* Gate matmul */
+            if (!moe_dispatch_quant(gate_shader, gate, &xt_slice, mm, gate_off,
+                    eid, emd, 1)) return 0;
+            /* Up matmul */
+            if (!moe_dispatch_quant(gate_shader, up, &xt_slice, mm, up_off,
+                    eid, emd, 1)) return 0;
+            /* SiLU(gate) * up → mid */
+            if (!ds4_gpu_swiglu_tensor(mid, gate, up, emd, clamp, 1.0f)) return 0;
+            /* Down matmul: mid → gate (temp) */
+            if (!moe_dispatch_quant(down_shader, gate, mid, mm, down_off,
+                    emd, od, 1)) return 0;
+            /* Accumulate: out[t * od + i] += weight * gate[i] */
+            VkBuffer gbuf; VkDeviceSize goff;
+            if (!find_buf(gate->ptr, gbuf, goff)) return 0;
+            VkDeviceSize out_t_off = ooff + (VkDeviceSize)t * od * sizeof(float);
+            VkDescriptorBufferInfo mac_bufs[2] = {
+                {gbuf, goff, (VkDeviceSize)od * sizeof(float)},
+                {obuf, out_t_off, (VkDeviceSize)od * sizeof(float)},
+            };
+            struct { uint32_t count; float weight; } mac_pc = { od, weight };
+            dispatch_simple("mac_f32", mac_bufs, 2, &mac_pc, sizeof(mac_pc), (od + 255) / 256, 1);
         }
     }
     return 1;
