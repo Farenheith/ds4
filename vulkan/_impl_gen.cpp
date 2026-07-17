@@ -1042,7 +1042,7 @@ static bool moe_dispatch_quant(const char *shader_name,
 {
     (void)mm;
     auto *sh = get_shader(shader_name);
-    if (!sh) return false;
+    if (!sh) { fprintf(stderr, "moe_dispatch_quant: shader %s not found\n", shader_name); return false; }
 
     /* Find buffers */
     VkBuffer xbuf, obuf; VkDeviceSize xoff, ooff;
