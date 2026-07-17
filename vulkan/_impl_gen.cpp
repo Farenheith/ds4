@@ -1139,21 +1139,12 @@ int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate,
         if (expert_idx < 0) continue;
         float weight = wp[e];
 
-        /* Gate and up: fast CPU path */
-        if (gate_type == 16 && in_nb <= 16) {
-            for (uint32_t row = 0; row < (uint32_t)expert_mid_dim; row++) {
-                const block_iq2_xxs *gr = (const block_iq2_xxs*)(gate_base + (uint64_t)expert_idx * gate_expert_bytes + (uint64_t)row * gate_row_bytes);
-                const block_iq2_xxs *ur = (const block_iq2_xxs*)(up_base + (uint64_t)expert_idx * gate_expert_bytes + (uint64_t)row * gate_row_bytes);
-                ds4_vec_dot_iq2_xxs_q8_K((int)(in_nb * 256), &gp[row], gr, xq);
-                ds4_vec_dot_iq2_xxs_q8_K((int)(in_nb * 256), &up_p[row], ur, xq);
-            }
-        } else {
-            for (uint32_t row = 0; row < (uint32_t)expert_mid_dim; row++) {
-                const uint8_t *gr = gate_base + (uint64_t)expert_idx * gate_expert_bytes + (uint64_t)row * gate_row_bytes;
-                const uint8_t *ur = up_base + (uint64_t)expert_idx * gate_expert_bytes + (uint64_t)row * gate_row_bytes;
-                gp[row] = gate_type == 16 ? moe_dot_iq2_xxs(gr, xp, expert_in_dim) : moe_dot_q8_0(gr, xp, expert_in_dim);
-                up_p[row] = gate_type == 16 ? moe_dot_iq2_xxs(ur, xp, expert_in_dim) : moe_dot_q8_0(ur, xp, expert_in_dim);
-            }
+        /* Gate and up: always use fast CPU path */
+        for (uint32_t row = 0; row < (uint32_t)expert_mid_dim; row++) {
+            const uint8_t *gr = gate_base + (uint64_t)expert_idx * gate_expert_bytes + (uint64_t)row * gate_row_bytes;
+            const uint8_t *ur = up_base + (uint64_t)expert_idx * gate_expert_bytes + (uint64_t)row * gate_row_bytes;
+            gp[row] = gate_type == 16 ? moe_dot_iq2_xxs(gr, xp, expert_in_dim) : moe_dot_q8_0(gr, xp, expert_in_dim);
+            up_p[row] = gate_type == 16 ? moe_dot_iq2_xxs(ur, xp, expert_in_dim) : moe_dot_q8_0(ur, xp, expert_in_dim);
         }
 
         /* SiLU */
