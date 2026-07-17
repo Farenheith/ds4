@@ -1230,6 +1230,8 @@ extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out,
             struct { uint32_t count; float weight; } mac_pc = { od, weight };
             dispatch_simple("mac_f32", mac_bufs, 2, &mac_pc, sizeof(mac_pc), (od + 255) / 256, 1);
         }
+        /* Flush per-token to avoid GPU watchdog timeout */
+        if (!ds4_gpu_flush_commands()) return 0;
     }
     return 1;
 }
