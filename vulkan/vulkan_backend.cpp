@@ -238,8 +238,6 @@ static int create_logical_device(void) {
     VkPhysicalDeviceVulkan12Features f12{};
     f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     f12.shaderFloat16 = VK_TRUE; f12.shaderInt8 = VK_TRUE;
-    f12.storageBuffer8BitAccess = VK_TRUE;
-    f12.uniformAndStorageBuffer8BitAccess = VK_TRUE;
     f12.shaderBufferInt64Atomics = VK_TRUE;
     f12.shaderSharedInt64Atomics = VK_TRUE;
     f12.hostQueryReset = VK_TRUE; f12.timelineSemaphore = VK_TRUE;
@@ -349,9 +347,6 @@ static int load_all_shaders(void) {
         {"matmul_q8_0_simple", 12}, /* 3 x uint32: in_dim, out_dim, blocks */
         {"matmul_f16", 12},   /* 3 x uint32 */
         {"rms_norm_weight_rows", 12},
-        {"mac_f32", 8},         /* uint count; float weight */
-        {"hc_expand_add", 12}, /* uint n_embd, n_hc, n_tok */
-        {"grouped_q8_0", 20},  /* uint n_groups, rank, group_dim, blocks_a, n_tok */
         {"head_rms_norm", 16},  /* n_tok + n_head + head_dim + eps */
         {"rope_tail", 44},     /* 11 x uint32 */
         {"iq2_xxs_matmul", 16}, /* 4 x uint32: in_dim, out_dim, n_tok, in_blocks */
@@ -424,7 +419,6 @@ static int begin_cmd(void) {
         c.cmd_buf_count++;
         if (c.cmd_buf_count >= 4) {
             vkResetCommandPool(g_vk.device, c.pool, 0);
-            vkResetDescriptorPool(g_vk.device, g_vk.desc_pool, 0);
             c.cmd_buf_count = 0;
             c.cmd_rot_idx = 0;
             c.ds_f16 = VK_NULL_HANDLE;
@@ -830,9 +824,64 @@ void ds4_gpu_print_memory_report(const char *label) {
     } else fprintf(stderr, "no allocator\n");
 }
 
-/* ---- GPU dispatch wrappers (see below) ---- */
+/* ---- Simple GPU ops with CPU fallback ---- */
 
-/* swiglu and add now dispatched via GPU (see GPU dispatch wrappers below) */
+int ds4_gpu_rms_norm_plain_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+                                   uint32_t n, float eps) {
+    if (!out || !x) return 0;
+    float *op = (float*)out->ptr; const float *xp = (const float*)x->ptr;
+    double sum = 0.0; for (uint32_t i = 0; i < n; i++) sum += (double)xp[i] * xp[i];
+    float rcp = 1.0f / sqrtf((float)(sum / n) + eps);
+    for (uint32_t i = 0; i < n; i++) op[i] = xp[i] * rcp;
+    return 1;
+}
+
+int ds4_gpu_rms_norm_plain_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+                                        uint32_t n, uint32_t rows, float eps) {
+    if (!out || !x) return 0;
+    float *op = (float*)out->ptr; const float *xp = (const float*)x->ptr;
+    for (uint32_t r = 0; r < rows; r++) {
+        double sum = 0.0;
+        for (uint32_t i = 0; i < n; i++) sum += (double)xp[r * n + i] * xp[r * n + i];
+        float rcp = 1.0f / sqrtf((float)(sum / n) + eps);
+        for (uint32_t i = 0; i < n; i++) op[r * n + i] = xp[r * n + i] * rcp;
+    }
+    return 1;
+}
+
+int ds4_gpu_rms_norm_weight_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+                                    const void *mm, uint64_t ms, uint64_t woff,
+                                    uint32_t n, float eps) {
+    if (!out || !x) return 0;
+    const float *w = (const float*)((const char*)mm + woff);
+    float *op = (float*)out->ptr; const float *xp = (const float*)x->ptr;
+    double sum = 0.0; for (uint32_t i = 0; i < n; i++) sum += (double)xp[i] * xp[i];
+    float rcp = 1.0f / sqrtf((float)(sum / n) + eps);
+    for (uint32_t i = 0; i < n; i++) op[i] = xp[i] * rcp * w[i];
+    return 1;
+}
+
+int ds4_gpu_swiglu_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *gate,
+                           const ds4_gpu_tensor *up, uint32_t n, float clamp, float weight) {
+    if (!out || !gate || !up) return 0;
+    float *op = (float*)out->ptr;
+    const float *gp = (const float*)gate->ptr;
+    const float *up_ = (const float*)up->ptr;
+    for (uint32_t i = 0; i < n; i++) {
+        float g = gp[i]; float u = up_[i] * weight;
+        float silu = g / (1.0f + expf(-g));
+        if (clamp > 0.0f) { if (silu > clamp) silu = clamp; if (silu < -clamp) silu = -clamp; }
+        op[i] = silu * u;
+    }
+    return 1;
+}
+
+int ds4_gpu_add_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b, uint32_t n) {
+    if (!out || !a || !b) return 0;
+    float *op = (float*)out->ptr; const float *ap = (const float*)a->ptr; const float *bp = (const float*)b->ptr;
+    for (uint32_t i = 0; i < n; i++) op[i] = ap[i] + bp[i];
+    return 1;
+}
 
 /* =========================================================================
  * Vulkan Compute Dispatch: matmul_q8_0
@@ -977,13 +1026,15 @@ int ds4_gpu_matmul_f16_tensor(
     VkBuffer wbuf = wit->second.buffer;
     uint64_t wbuf_off = weight_offset - wit->first;
     const bool is_decode = (n_tok == 1);
-    /* Always allocate fresh DS — no caching */
-    VkDescriptorSetAllocateInfo dai{};
-    dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dai.descriptorPool = g_vk.desc_pool; dai.descriptorSetCount = 1;
-    dai.pSetLayouts = &sh.desc_layout;
-    VkDescriptorSet ds;
-    if (vkAllocateDescriptorSets(g_vk.device, &dai, &ds) != VK_SUCCESS) return 0;
+    /* Per-dispatch descriptor set (fresh each call) */
+    VkDescriptorSet &ds = c.ds_f16;
+    if (ds == VK_NULL_HANDLE) {
+        VkDescriptorSetAllocateInfo dai{};
+        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dai.descriptorPool = g_vk.desc_pool; dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &sh.desc_layout;
+        if (vkAllocateDescriptorSets(g_vk.device, &dai, &ds) != VK_SUCCESS) return 0;
+    }
     VkDeviceSize x_size = std::min<VkDeviceSize>(xbuf == obuf ? (ooff - xoff) : VK_WHOLE_SIZE, in_dim * n_tok * sizeof(float));
     VkDeviceSize w_size = std::min<VkDeviceSize>(
         wit->second.size - (wbuf_off > wit->second.size ? 0 : wbuf_off),
@@ -1020,7 +1071,90 @@ int ds4_gpu_matmul_f16_tensor(
     return 1;
 }
 
-/* ---- embed_token_hc_tensor (CPU) ---- */
+/* ---- rms_norm_weight_rows_tensor dispatch ---- */
+int ds4_gpu_rms_norm_weight_rows_tensor(
+    ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+    const void *model_map, uint64_t model_size,
+    uint64_t weight_offset, uint32_t n, uint32_t rows, float eps)
+{
+    if (!out || !x) return 0;
+    /* Use CPU implementation for now (Vulkan shader exists but dispatch needs weight buffer) */
+    float *op = (float*)out->ptr; const float *xp = (const float*)x->ptr;
+    const float *wp = (const float*)((const char*)model_map + weight_offset);
+    for (uint32_t r = 0; r < rows; r++) {
+        double sum = 0.0; for (uint32_t i = 0; i < n; i++) sum += (double)xp[r*n+i] * xp[r*n+i];
+        float rcp = 1.0f / sqrtf((float)(sum / n) + eps);
+        for (uint32_t i = 0; i < n; i++) op[r*n+i] = xp[r*n+i] * rcp * wp[i];
+    }
+    return 1;
+}
+
+extern "C" {
+/* ---- head_rms_norm_rope_tail_tensor ---- */
+int ds4_gpu_head_rms_norm_rope_tail_tensor(ds4_gpu_tensor *x,
+    uint32_t n_tok, uint32_t n_head, uint32_t head_dim, uint32_t n_rot,
+    uint32_t pos0, uint32_t n_ctx_orig, bool inverse, float freq_base,
+    float freq_scale, float ext_factor, float attn_factor, float beta_fast,
+    float beta_slow, float eps)
+{
+    (void)n_ctx_orig; (void)ext_factor; (void)attn_factor; (void)beta_fast; (void)beta_slow;
+    if (ds4_gpu_head_rms_norm_tensor(x, n_tok, n_head, head_dim, eps) == 0) return 0;
+    return ds4_gpu_rope_tail_tensor(x, n_tok, n_head, head_dim, n_rot, pos0,
+                                     n_ctx_orig, (int)inverse, freq_base, freq_scale,
+                                     ext_factor, attn_factor, beta_fast, beta_slow);
+}
+
+/* ---- head_rms_norm_tensor dispatch ---- */
+int ds4_gpu_head_rms_norm_tensor(ds4_gpu_tensor *x, uint32_t n_tok,
+                                  uint32_t n_head, uint32_t head_dim, float eps)
+{
+    if (!x || !x->ptr) return 0;
+    /* CPU implementation */
+    float *d = (float*)x->ptr;
+    for (uint32_t t = 0; t < n_tok; t++) {
+        for (uint32_t h = 0; h < n_head; h++) {
+            uint64_t off = ((uint64_t)t * n_head + h) * head_dim;
+            double sum = 0.0; for (uint32_t i = 0; i < head_dim; i++) sum += (double)d[off + i] * d[off + i];
+            float rcp = 1.0f / sqrtf((float)(sum / head_dim) + eps);
+            for (uint32_t i = 0; i < head_dim; i++) d[off + i] *= rcp;
+        }
+    }
+    return 1;
+}
+
+/* ---- rope_tail_tensor dispatch ---- */
+int ds4_gpu_rope_tail_tensor(ds4_gpu_tensor *x, uint32_t n_tok, uint32_t n_head,
+                              uint32_t head_dim, uint32_t n_rot, uint32_t pos0,
+                              uint32_t n_ctx_orig, bool inverse, float freq_base,
+                              float freq_scale, float ext_factor, float attn_factor,
+                              float beta_fast, float beta_slow)
+{
+    (void)n_ctx_orig; (void)ext_factor; (void)attn_factor; (void)beta_fast; (void)beta_slow;
+    if (!x || !x->ptr) return 0;
+    /* CPU fallback */
+    float *d = (float*)x->ptr;
+    for (uint32_t t = 0; t < n_tok; t++) {
+        for (uint32_t h = 0; h < n_head; h++) {
+            uint32_t off = (t * n_head + h) * head_dim;
+            for (uint32_t i = 0; i < n_rot; i += 2) {
+                float theta = powf(freq_base, -2.0f * (float)i / (float)head_dim);
+                float cs = cosf(pos0 * theta * freq_scale);
+                float sn = sinf(pos0 * theta * freq_scale);
+                float v0 = d[off + i], v1 = d[off + i + 1];
+                if (!inverse) {
+                    d[off + i] = v0 * cs - v1 * sn;
+                    d[off + i + 1] = v0 * sn + v1 * cs;
+                } else {
+                    d[off + i] = v0 * cs + v1 * sn;
+                    d[off + i + 1] = -v0 * sn + v1 * cs;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+/* ---- embed_token_hc_tensor ---- */
 int ds4_gpu_embed_token_hc_tensor(ds4_gpu_tensor *out_hc,
     const void *model_map, uint64_t model_size, uint64_t weight_offset,
     uint32_t n_vocab, uint32_t token, uint32_t n_embd, uint32_t n_hc)
@@ -1073,6 +1207,8 @@ int ds4_gpu_attn_q_b_f16_head_rms_rope_tail_tensor(
      * The caller has a fallback path. */
     return 1;
 }
+
+} /* extern "C" */
 
 /* ---- DSV4-specific extern C implementations ---- */
 extern "C" {
@@ -1296,15 +1432,13 @@ static ShaderEntry* get_shader(const char *name) {
     return &g_vk.shaders[si->second];
 }
 
-/* Always allocate fresh DS per dispatch — no caching */
+/* Allocate or reuse a descriptor set for generic shader dispatches */
 static bool prepare_generic_ds(VkDescriptorSetLayout layout, VkDescriptorSet &ds) {
-    VkDescriptorSetAllocateInfo dai{};
-    dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dai.descriptorPool = g_vk.desc_pool; dai.descriptorSetCount = 1;
-    dai.pSetLayouts = &layout;
-    VkResult r = vkAllocateDescriptorSets(g_vk.device, &dai, &ds);
-    if (r != VK_SUCCESS) {
-        vkResetDescriptorPool(g_vk.device, g_vk.desc_pool, 0);
+    if (ds == VK_NULL_HANDLE) {
+        VkDescriptorSetAllocateInfo dai{};
+        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dai.descriptorPool = g_vk.desc_pool; dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &layout;
         if (vkAllocateDescriptorSets(g_vk.device, &dai, &ds) != VK_SUCCESS) return false;
     }
     return true;
@@ -1347,170 +1481,7 @@ static bool dispatch_simple(const char *shader_name,
         vkCmdDispatch(c.cmd, grid_x, grid_y, 1);
     }
     c.command_count++;
-    /* Memory barrier for subsequent reads */
-    VkMemoryBarrier mb{};
-    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(c.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 1, &mb, 0, nullptr, 0, nullptr);
     return true;
-}
-
-/* Flush pending GPU work and sync — CPU safe to read GPU-written buffers after this */
-static void sync_gpu(void) {
-    auto &c = get_cmd_ctx();
-    if (c.command_count > 0) {
-        end_and_submit();
-        wait_cmd();
-        begin_cmd();
-    }
-}
-
-/* ---- GPU dispatch wrappers ---- */
-
-int ds4_gpu_swiglu_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *gate,
-                           const ds4_gpu_tensor *up, uint32_t n, float clamp, float weight) {
-    if (!out || !gate || !up) return 0;
-    VkBuffer gbuf, ubuf, obuf; VkDeviceSize goff, uoff, ooff;
-    if (!find_buf(gate->ptr, gbuf, goff)) return 0;
-    if (!find_buf(up->ptr, ubuf, uoff)) return 0;
-    if (!find_buf(out->ptr, obuf, ooff)) return 0;
-    VkDescriptorBufferInfo bufs[3] = {
-        {gbuf, goff, (VkDeviceSize)n * sizeof(float)},
-        {ubuf, uoff, (VkDeviceSize)n * sizeof(float)},
-        {obuf, ooff, (VkDeviceSize)n * sizeof(float)},
-    };
-    struct { uint32_t n; float clamp, weight; } pc = { n, clamp, weight };
-    if (!dispatch_simple("swiglu", bufs, 3, &pc, sizeof(pc), (n + 255) / 256, 1)) return 0;
-    return 1;
-}
-
-int ds4_gpu_add_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b, uint32_t n) {
-    if (!out || !a || !b) return 0;
-    VkBuffer abuf, bbuf, obuf; VkDeviceSize aoff, boff, ooff;
-    if (!find_buf(a->ptr, abuf, aoff)) return 0;
-    if (!find_buf(b->ptr, bbuf, boff)) return 0;
-    if (!find_buf(out->ptr, obuf, ooff)) return 0;
-    VkDescriptorBufferInfo bufs[3] = {
-        {abuf, aoff, (VkDeviceSize)n * sizeof(float)},
-        {bbuf, boff, (VkDeviceSize)n * sizeof(float)},
-        {obuf, ooff, (VkDeviceSize)n * sizeof(float)},
-    };
-    if (!dispatch_simple("add_f32", bufs, 3, &n, sizeof(n), (n + 255) / 256, 1)) return 0;
-    return 1;
-}
-
-int ds4_gpu_rms_norm_plain_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
-                                   uint32_t n, float eps) {
-    return ds4_gpu_rms_norm_plain_rows_tensor(out, x, n, 1, eps);
-}
-
-int ds4_gpu_rms_norm_plain_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
-                                        uint32_t n, uint32_t rows, float eps) {
-    if (!out || !x) return 0;
-    VkBuffer xbuf, obuf; VkDeviceSize xoff, ooff;
-    if (!find_buf(x->ptr, xbuf, xoff)) return 0;
-    if (!find_buf(out->ptr, obuf, ooff)) return 0;
-    VkDescriptorBufferInfo bufs[2] = {
-        {xbuf, xoff, (VkDeviceSize)n * rows * sizeof(float)},
-        {obuf, ooff, (VkDeviceSize)n * rows * sizeof(float)},
-    };
-    struct { uint32_t n, rows; float eps; } pc = { n, rows, eps };
-    if (!dispatch_simple("rms_norm", bufs, 2, &pc, sizeof(pc), rows, 1)) return 0;
-    return 1;
-}
-
-int ds4_gpu_rms_norm_weight_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
-                                    const void *mm, uint64_t ms, uint64_t woff,
-                                    uint32_t n, float eps) {
-    (void)mm; (void)ms;
-    if (!out || !x) return 0;
-    VkBuffer xbuf, obuf; VkDeviceSize xoff, ooff;
-    VkBuffer wbuf; uint64_t wbuf_off;
-    if (!find_buf(x->ptr, xbuf, xoff)) return 0;
-    if (!find_buf(out->ptr, obuf, ooff)) return 0;
-    if (!find_weight(woff, wbuf, wbuf_off)) return 0;
-    VkDescriptorBufferInfo bufs[3] = {
-        {xbuf, xoff, (VkDeviceSize)n * sizeof(float)},
-        {wbuf, (VkDeviceSize)wbuf_off, (VkDeviceSize)n * sizeof(float)},
-        {obuf, ooff, (VkDeviceSize)n * sizeof(float)},
-    };
-    struct { uint32_t n, rows; float eps; } pc = { n, 1, eps };
-    if (!dispatch_simple("rms_norm_weight", bufs, 3, &pc, sizeof(pc), 1, 1)) return 0;
-    return 1;
-}
-
-int ds4_gpu_rms_norm_weight_rows_tensor(
-    ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
-    const void *model_map, uint64_t model_size,
-    uint64_t weight_offset, uint32_t n, uint32_t rows, float eps)
-{
-    (void)model_map; (void)model_size;
-    if (!out || !x) return 0;
-    VkBuffer xbuf, obuf; VkDeviceSize xoff, ooff;
-    VkBuffer wbuf; uint64_t wbuf_off;
-    if (!find_buf(x->ptr, xbuf, xoff)) return 0;
-    if (!find_buf(out->ptr, obuf, ooff)) return 0;
-    if (!find_weight(weight_offset, wbuf, wbuf_off)) return 0;
-    VkDescriptorBufferInfo bufs[3] = {
-        {xbuf, xoff, (VkDeviceSize)n * rows * sizeof(float)},
-        {wbuf, (VkDeviceSize)wbuf_off, (VkDeviceSize)n * sizeof(float)},
-        {obuf, ooff, (VkDeviceSize)n * rows * sizeof(float)},
-    };
-    struct { uint32_t n, rows; float eps; } pc = { n, rows, eps };
-    if (!dispatch_simple("rms_norm_weight_rows", bufs, 3, &pc, sizeof(pc), rows, 1)) return 0;
-    return 1;
-}
-
-int ds4_gpu_head_rms_norm_tensor(ds4_gpu_tensor *x, uint32_t n_tok,
-                                  uint32_t n_head, uint32_t head_dim, float eps)
-{
-    if (!x || !x->ptr) return 0;
-    VkBuffer xbuf; VkDeviceSize xoff;
-    if (!find_buf(x->ptr, xbuf, xoff)) return 0;
-    uint32_t total = n_tok * n_head;
-    VkDescriptorBufferInfo bufs[1] = {
-        {xbuf, xoff, (VkDeviceSize)total * head_dim * sizeof(float)},
-    };
-    struct { uint32_t n_tok, n_head, head_dim; float eps; } pc = { n_tok, n_head, head_dim, eps };
-    if (!dispatch_simple("head_rms_norm", bufs, 1, &pc, sizeof(pc), total, 1)) return 0;
-    return 1;
-}
-
-int ds4_gpu_rope_tail_tensor(ds4_gpu_tensor *x, uint32_t n_tok, uint32_t n_head,
-                              uint32_t head_dim, uint32_t n_rot, uint32_t pos0,
-                              uint32_t n_ctx_orig, bool inverse, float freq_base,
-                              float freq_scale, float ext_factor, float attn_factor,
-                              float beta_fast, float beta_slow)
-{
-    (void)n_ctx_orig; (void)ext_factor; (void)attn_factor; (void)beta_fast; (void)beta_slow;
-    if (!x || !x->ptr) return 0;
-    VkBuffer xbuf; VkDeviceSize xoff;
-    if (!find_buf(x->ptr, xbuf, xoff)) return 0;
-    uint32_t total = n_tok * n_head;
-    VkDescriptorBufferInfo bufs[1] = {
-        {xbuf, xoff, (VkDeviceSize)total * head_dim * sizeof(float)},
-    };
-    struct { uint32_t n_tok, n_head, head_dim, n_rot, pos0, n_ctx_orig; int inverse; float freq_base, freq_scale; } pc = {
-        n_tok, n_head, head_dim, n_rot, pos0, n_ctx_orig, (int)inverse, freq_base, freq_scale
-    };
-    if (!dispatch_simple("rope_tail", bufs, 1, &pc, sizeof(pc), total, 1)) return 0;
-    return 1;
-}
-
-int ds4_gpu_head_rms_norm_rope_tail_tensor(ds4_gpu_tensor *x,
-    uint32_t n_tok, uint32_t n_head, uint32_t head_dim, uint32_t n_rot,
-    uint32_t pos0, uint32_t n_ctx_orig, bool inverse, float freq_base,
-    float freq_scale, float ext_factor, float attn_factor, float beta_fast,
-    float beta_slow, float eps)
-{
-    (void)n_ctx_orig; (void)ext_factor; (void)attn_factor; (void)beta_fast; (void)beta_slow;
-    if (!ds4_gpu_head_rms_norm_tensor(x, n_tok, n_head, head_dim, eps)) return 0;
-    return ds4_gpu_rope_tail_tensor(x, n_tok, n_head, head_dim, n_rot, pos0,
-                                     n_ctx_orig, inverse, freq_base, freq_scale,
-                                     ext_factor, attn_factor, beta_fast, beta_slow);
 }
 
 /* ---- AUTO-GENERATED CPU IMPLEMENTATIONS ---- */

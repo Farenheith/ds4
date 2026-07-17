@@ -7,7 +7,8 @@
  * Grid: (y_scale, ceil(out_dim/y_scale), n_tok). 2D grid for out_dim up to 4G.
  * row = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.y_scale
  *
- * Q8_0 block = 36 bytes: float d (4) + int8 qs[32] (32) = 36 bytes = 9 x uint32.
+ * Q8_0 block = 34 bytes: uint16 d (fp16, 2) + int8 qs[32] (32) = 34 bytes.
+ * Stored as uint32 array; each block straddles 8.5 uint32s.
  */
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -32,6 +33,15 @@ int extract_i8(uint word, uint byte_i) {
     return raw < 128u ? int(raw) : int(raw) - 256;
 }
 
+/* Convert uint16 stored in fp16 format to float32 */
+float f16tof32(uint h) {
+    uint s = h & 0x8000u; uint e = (h >> 10) & 0x1fu; uint m = h & 0x3ffu;
+    if (e == 0u) { if (m == 0u) return s != 0u ? -0.0 : 0.0; return (s != 0u ? -1.0 : 1.0) * float(m) * (1.0 / 16384.0 / 1024.0); }
+    if (e == 31u) { return m == 0u ? (s != 0u ? -1.0/0.0 : 1.0/0.0) : 0.0/0.0; }
+    float fm = 1.0 + float(m) / 1024.0; int exp = int(e) - 15;
+    return (s != 0u ? -1.0 : 1.0) * fm * exp2(float(exp));
+}
+
 void main() {
     uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * pc.y_scale;
     uint tok = gl_WorkGroupID.z;
@@ -48,17 +58,28 @@ void main() {
     uint row_blk = row * pc.blocks_per_row;
 
     for (uint b = lid; b < pc.blocks_per_row; b += 256u) {
-        uint blk_off = (row_blk + b) * 9u;
-        float d = uintBitsToFloat(w_buf[blk_off]);
+        /* Each block is 34 bytes. Compute byte offset of this block. */
+        uint blk_byte = (row_blk + b) * 34u;
 
+        /* Read fp16 scale d from bytes blk_byte..blk_byte+1 */
+        uint dw = w_buf[blk_byte / 4u];
+        uint doff = (blk_byte & 3u) * 8u;
+        float d = f16tof32((dw >> doff) & 0xFFFFu);
+
+        /* qs starts at byte blk_byte+2. Read 32 bytes of qs via uint reads. */
+        uint qs_byte = blk_byte + 2u;
         uint base = b * 32u;
+
         for (uint w = 0u; w < 8u; w++) {
-            uint word = w_buf[blk_off + 1u + w];
+            uint qw = w_buf[qs_byte / 4u];
+            uint qoff = (qs_byte & 3u) * 8u;
+            uint word = qw >> qoff;
             uint byte_base = base + w * 4u;
             for (uint j = 0u; j < 4u && (byte_base + j) < pc.in_dim; j++) {
                 int q = extract_i8(word, j);
                 sum += double(sx[byte_base + j]) * double(d * float(q));
             }
+            qs_byte += 4u;
         }
     }
 
