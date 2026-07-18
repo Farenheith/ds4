@@ -1155,6 +1155,16 @@ int ds4_gpu_rope_tail_tensor(ds4_gpu_tensor *x, uint32_t n_tok, uint32_t n_head,
     return 1;
 }
 
+/* ---- Helper: convert float16 (uint16) to float32 ---- */
+static inline float f16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15);
+    uint32_t exp = (uint32_t)((h >> 10) & 0x1f);
+    uint32_t mant = (uint32_t)(h & 0x3ff);
+    if (exp == 0) return (sign ? -1.0f : 1.0f) * ldexpf((float)mant, -24);
+    if (exp == 31) return mant ? NAN : (sign ? -INFINITY : INFINITY);
+    return (sign ? -1.0f : 1.0f) * ldexpf((float)mant + 1024.0f, (int)exp - 25);
+}
+
 /* ---- embed_token_hc_tensor ---- */
 int ds4_gpu_embed_token_hc_tensor(ds4_gpu_tensor *out_hc,
     const void *model_map, uint64_t model_size, uint64_t weight_offset,
@@ -1165,8 +1175,13 @@ int ds4_gpu_embed_token_hc_tensor(ds4_gpu_tensor *out_hc,
     int32_t id = (int32_t)token;
     if (id < 0) id = 0;
     if ((uint32_t)id >= n_vocab) id = 0;
-    const float *w = (const float*)((const char*)model_map + weight_offset);
-    memcpy(out_hc->ptr, w + (uint64_t)id * n_embd, n_embd * sizeof(float));
+    /* Model stores embedding as F16; convert to F32 */
+    const uint16_t *w = (const uint16_t*)((const char*)model_map + weight_offset);
+    float *out = (float*)out_hc->ptr;
+    for (uint32_t i = 0; i < n_embd; i++) {
+        uint16_t h = w[(uint64_t)id * n_embd + i];
+        out[i] = f16_to_f32(h);
+    }
     return 1;
 }
 
@@ -1179,12 +1194,16 @@ int ds4_gpu_embed_tokens_hc_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor 
     if (!out_hc || !tokens || !model_map) return 0;
     const int32_t *tok = (const int32_t*)tokens->ptr;
     float *out = (float*)out_hc->ptr;
-    const float *w = (const float*)((const char*)model_map + weight_offset);
+    /* Model stores embedding as F16; convert to F32 */
+    const uint16_t *w = (const uint16_t*)((const char*)model_map + weight_offset);
     for (uint32_t t = 0; t < n_tokens; t++) {
         int32_t id = tok[t];
         if (id < 0) id = 0;
         if ((uint32_t)id >= n_vocab) id = 0;
-        memcpy(out + t * n_embd, w + (uint64_t)id * n_embd, n_embd * sizeof(float));
+        for (uint32_t i = 0; i < n_embd; i++) {
+            uint16_t h = w[(uint64_t)id * n_embd + i];
+            out[t * n_embd + i] = f16_to_f32(h);
+        }
     }
     return 1;
 }
