@@ -825,6 +825,16 @@ void ds4_gpu_print_memory_report(const char *label) {
     } else fprintf(stderr, "no allocator\n");
 }
 
+/* ---- Helper: convert float16 (uint16) to float32 ---- */
+static inline float f16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15);
+    uint32_t exp = (uint32_t)((h >> 10) & 0x1f);
+    uint32_t mant = (uint32_t)(h & 0x3ff);
+    if (exp == 0) return (sign ? -1.0f : 1.0f) * ldexpf((float)mant, -24);
+    if (exp == 31) return mant ? NAN : (sign ? -INFINITY : INFINITY);
+    return (sign ? -1.0f : 1.0f) * ldexpf((float)mant + 1024.0f, (int)exp - 25);
+}
+
 /* ---- Simple GPU ops with CPU fallback ---- */
 
 int ds4_gpu_rms_norm_plain_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
@@ -841,6 +851,7 @@ int ds4_gpu_rms_norm_plain_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor
                                         uint32_t n, uint32_t rows, float eps) {
     if (!out || !x) return 0;
     float *op = (float*)out->ptr; const float *xp = (const float*)x->ptr;
+    fprintf(stderr, "RMS_NORM: x[0]=%.6f x[100]=%.6f n=%u rows=%u\n", xp[0], xp[100], n, rows);
     for (uint32_t r = 0; r < rows; r++) {
         double sum = 0.0;
         for (uint32_t i = 0; i < n; i++) sum += (double)xp[r * n + i] * xp[r * n + i];
@@ -853,12 +864,14 @@ int ds4_gpu_rms_norm_plain_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor
 int ds4_gpu_rms_norm_weight_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
                                     const void *mm, uint64_t ms, uint64_t woff,
                                     uint32_t n, float eps) {
+    (void)ms;
     if (!out || !x) return 0;
-    const float *w = (const float*)((const char*)mm + woff);
+    /* RMS norm weight is stored as F16 in the model map */
+    const uint16_t *w_f16 = (const uint16_t*)((const char*)mm + woff);
     float *op = (float*)out->ptr; const float *xp = (const float*)x->ptr;
     double sum = 0.0; for (uint32_t i = 0; i < n; i++) sum += (double)xp[i] * xp[i];
     float rcp = 1.0f / sqrtf((float)(sum / n) + eps);
-    for (uint32_t i = 0; i < n; i++) op[i] = xp[i] * rcp * w[i];
+    for (uint32_t i = 0; i < n; i++) op[i] = xp[i] * rcp * f16_to_f32(w_f16[i]);
     return 1;
 }
 
@@ -999,6 +1012,9 @@ int ds4_gpu_matmul_f16_tensor(
 {
     (void)model_map; (void)model_size;
     if (!out || !x) return 0;
+    fprintf(stderr, "F16MATMUL: x[0]=%.6f x[100]=%.6f in_dim=%lu out_dim=%lu\n",
+        ((const float*)x->ptr)[0], ((const float*)x->ptr)[100],
+        (unsigned long)in_dim, (unsigned long)out_dim);
 
     auto si = g_vk.shader_map.find("matmul_f16");
     if (si == g_vk.shader_map.end()) return 0;
@@ -1155,16 +1171,6 @@ int ds4_gpu_rope_tail_tensor(ds4_gpu_tensor *x, uint32_t n_tok, uint32_t n_head,
     return 1;
 }
 
-/* ---- Helper: convert float16 (uint16) to float32 ---- */
-static inline float f16_to_f32(uint16_t h) {
-    uint32_t sign = (uint32_t)(h >> 15);
-    uint32_t exp = (uint32_t)((h >> 10) & 0x1f);
-    uint32_t mant = (uint32_t)(h & 0x3ff);
-    if (exp == 0) return (sign ? -1.0f : 1.0f) * ldexpf((float)mant, -24);
-    if (exp == 31) return mant ? NAN : (sign ? -INFINITY : INFINITY);
-    return (sign ? -1.0f : 1.0f) * ldexpf((float)mant + 1024.0f, (int)exp - 25);
-}
-
 /* ---- embed_token_hc_tensor ---- */
 int ds4_gpu_embed_token_hc_tensor(ds4_gpu_tensor *out_hc,
     const void *model_map, uint64_t model_size, uint64_t weight_offset,
@@ -1207,27 +1213,6 @@ int ds4_gpu_embed_tokens_hc_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor 
     }
     return 1;
 }
-
-/* ---- attn_q_b_f16_head_rms_rope_tail_tensor ---- */
-int ds4_gpu_attn_q_b_f16_head_rms_rope_tail_tensor(
-    ds4_gpu_tensor *q, ds4_gpu_tensor *q_half,
-    const void *model_map, uint64_t model_size, uint64_t w_off, uint64_t in_dim,
-    uint64_t out_dim, const ds4_gpu_tensor *qr_norm, uint32_t n_tok,
-    uint32_t n_head, uint32_t head_dim, uint32_t n_rot, uint32_t pos0,
-    uint32_t n_ctx_orig, bool inverse, float freq_base, float freq_scale,
-    float ext_factor, float attn_factor, float beta_fast, float beta_slow,
-    float eps)
-{
-    (void)q_half; (void)model_size; (void)w_off; (void)in_dim; (void)out_dim;
-    (void)qr_norm; (void)n_ctx_orig; (void)inverse;
-    (void)ext_factor; (void)attn_factor; (void)beta_fast; (void)beta_slow;
-    /* Fused Q_B matmul + head_rms_norm + rope.
-     * Since we implement matmul_q8_0 and head_rms_norm separately,
-     * just call them in sequence. For now, return 1 (stub).
-     * The caller has a fallback path. */
-    return 1;
-}
-
 } /* extern "C" */
 
 /* ---- DSV4-specific extern C implementations ---- */
@@ -1272,17 +1257,17 @@ int ds4_gpu_dsv4_qkv_rms_norm_rows_tensor(
     (void)ms;
     if (!q_out || !q || !kv_out || !kv || !mm) return 0;
     float *qop = (float*)q_out->ptr; const float *qp = (const float*)q->ptr;
-    const float *qw = (const float*)((const char*)mm + qwo);
+    const uint16_t *qw_f16 = (const uint16_t*)((const char*)mm + qwo);
     float *kvop = (float*)kv_out->ptr; const float *kvp = (const float*)kv->ptr;
-    const float *kvw = (const float*)((const char*)mm + kvwo);
+    const uint16_t *kvw_f16 = (const uint16_t*)((const char*)mm + kvwo);
     for (uint32_t r = 0; r < rows; r++) {
         double qs = 0.0, kvs = 0.0;
         for (uint32_t i = 0; i < qn; i++) qs += (double)qp[r*qn+i] * qp[r*qn+i];
         for (uint32_t i = 0; i < kvn; i++) kvs += (double)kvp[r*kvn+i] * kvp[r*kvn+i];
         float qr = 1.0f / sqrtf((float)(qs / qn) + eps);
         float kvr = 1.0f / sqrtf((float)(kvs / kvn) + eps);
-        for (uint32_t i = 0; i < qn; i++) qop[r*qn+i] = qp[r*qn+i] * qr * qw[i];
-        for (uint32_t i = 0; i < kvn; i++) kvop[r*kvn+i] = kvp[r*kvn+i] * kvr * kvw[i];
+        for (uint32_t i = 0; i < qn; i++) qop[r*qn+i] = qp[r*qn+i] * qr * f16_to_f32(qw_f16[i]);
+        for (uint32_t i = 0; i < kvn; i++) kvop[r*kvn+i] = kvp[r*kvn+i] * kvr * f16_to_f32(kvw_f16[i]);
     }
     return 1;
 }
@@ -1507,6 +1492,30 @@ static bool dispatch_simple(const char *shader_name,
 /* ---- AUTO-GENERATED CPU IMPLEMENTATIONS ---- */
 extern "C" {
 #include "_impl_gen.cpp"
+}
+
+/* ---- Fused Q_B F16 matmul + RMS norm + RoPE ---- */
+int ds4_gpu_attn_q_b_f16_head_rms_rope_tail_tensor(
+    ds4_gpu_tensor *q, ds4_gpu_tensor *q_half,
+    const void *model_map, uint64_t model_size, uint64_t w_off, uint64_t in_dim,
+    uint64_t out_dim, const ds4_gpu_tensor *qr_norm, uint32_t n_tok,
+    uint32_t n_head, uint32_t head_dim, uint32_t n_rot, uint32_t pos0,
+    uint32_t n_ctx_orig, bool inverse, float freq_base, float freq_scale,
+    float ext_factor, float attn_factor, float beta_fast, float beta_slow,
+    float eps)
+{
+    (void)q_half; (void)model_size;
+    (void)ext_factor; (void)attn_factor; (void)beta_fast; (void)beta_slow;
+    (void)n_ctx_orig; (void)inverse;
+    if (!q || !model_map || !qr_norm) return 0;
+    if (!ds4_gpu_matmul_f16_tensor(q, model_map, model_size, w_off,
+            in_dim, out_dim, qr_norm, n_tok)) return 0;
+    ds4_gpu_synchronize();  /* Ensure GPU data is visible to CPU */
+    if (!ds4_gpu_head_rms_norm_tensor(q, n_tok, n_head, head_dim, eps)) return 0;
+    ds4_gpu_flush_commands();
+    return ds4_gpu_rope_tail_tensor(q, n_tok, n_head, head_dim, n_rot, pos0,
+            n_ctx_orig, inverse, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow);
 }
 
 /* ---- BEGIN AUTO-GENERATED STUBS ---- */

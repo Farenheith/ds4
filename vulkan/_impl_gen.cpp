@@ -125,7 +125,8 @@ int ds4_gpu_repeat_hc_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *row,
     };
     struct { uint32_t n_embd, n_hc, n_tok; } pc = {n_embd, n_hc, n_tok};
     uint32_t gx = (n_embd + 255) / 256;
-    return dispatch_simple("repeat_hc", bufs, 2, &pc, sizeof(pc), gx, n_tok) ? 1 : 0;
+    if (!dispatch_simple("repeat_hc", bufs, 2, &pc, sizeof(pc), gx, n_tok)) return 0;
+    return ds4_gpu_flush_commands() ? 1 : 0;
 }
 
 /* ----------------------------------------------------------------------- */
