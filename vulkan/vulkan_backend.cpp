@@ -910,12 +910,30 @@ int ds4_gpu_matmul_q8_0_tensor(
     const ds4_gpu_tensor *x, uint64_t n_tok)
 {
     (void)model_map; (void)model_size;
+    fprintf(stderr, "Q8MATMUL id=%lu od=%lu ntok=%lu\n", (unsigned long)in_dim, (unsigned long)out_dim, (unsigned long)n_tok);
     if (!out || !x) return 0;
     uint64_t n_blocks = (in_dim + 31) / 32;
 
     /* Get shader */
-    /* Skip dispatch for very large out_dim (e.g. output head, n_vocab=129280) */
-    if (out_dim > 100000) return 1;
+    /* Output head (vocabulary projection, 129K classes): use CPU fallback */
+    if (out_dim > 100000) {
+        const float *xp = (const float*)x->ptr;
+        float *op = (float*)out->ptr;
+        const char *base = (const char*)model_map + weight_offset;
+        for (uint64_t o = 0; o < out_dim; o++) {
+            double sum = 0.0;
+            for (uint64_t b = 0; b < n_blocks; b++) {
+                uint64_t blk = (o * n_blocks + b) * 34u;
+                uint16_t d_raw; memcpy(&d_raw, base + blk, 2);
+                float d = f16_to_f32(d_raw);
+                const int8_t *qs = (const int8_t*)(base + blk + 2);
+                for (uint32_t j = 0; j < 32; j++)
+                    sum += (double)xp[b * 32u + j] * (double)d * (double)qs[j];
+            }
+            op[o] = (float)sum;
+        }
+        return 1;
+    }
     auto si = g_vk.shader_map.find("matmul_q8_0");
     if (si == g_vk.shader_map.end()) return 0;
     auto &sh = g_vk.shaders[si->second];
@@ -1281,6 +1299,7 @@ int ds4_gpu_store_raw_kv_batch_tensor(ds4_gpu_tensor *raw_cache, const ds4_gpu_t
     uint32_t raw_cap, uint32_t pos0, uint32_t n_tokens, uint32_t head_dim)
 {
     if (!raw_cache || !kv) return 0;
+    fprintf(stderr, "KV_STORE pos0=%u n=%u hd=%u\n", pos0, n_tokens, head_dim);
     float *cache = (float*)raw_cache->ptr;
     const float *kvp = (const float*)kv->ptr;
     /* Row size = n_head * head_dim per token. Compute from total size. */
@@ -1302,6 +1321,7 @@ int ds4_gpu_attention_decode_raw_batch_heads_tensor(ds4_gpu_tensor *heads,
 {
     (void)mm; (void)ms; (void)sinks_off;
     if (!heads || !q || !raw_kv) return 0;
+    fprintf(stderr, "ATTN_CPU n_tok=%u n_raw=%u pos0=%u win=%u cap=%u\n", n_tokens, n_raw, pos0, window, raw_cap);
     float *h = (float*)heads->ptr;
     const float *qp = (const float*)q->ptr;
     const float *kv = (const float*)raw_kv->ptr;
@@ -1475,7 +1495,8 @@ static bool dispatch_simple(const char *shader_name,
     uint32_t grid_x, uint32_t grid_y)
 {
     auto *sh = get_shader(shader_name);
-    if (!sh) return false;
+    if (!sh) { fprintf(stderr, "dis %s NOT FOUND\n", shader_name); return false; }
+    fprintf(stderr, "dis %s gx=%u gy=%u\n", shader_name, grid_x, grid_y);
     auto &c = get_cmd_ctx();
     vkCmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sh->pipeline);
     if (!prepare_generic_ds(sh->desc_layout, c.ds_generic)) return false;
