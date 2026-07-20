@@ -910,7 +910,6 @@ int ds4_gpu_matmul_q8_0_tensor(
     const ds4_gpu_tensor *x, uint64_t n_tok)
 {
     (void)model_map; (void)model_size;
-    fprintf(stderr, "Q8MATMUL id=%lu od=%lu ntok=%lu\n", (unsigned long)in_dim, (unsigned long)out_dim, (unsigned long)n_tok);
     if (!out || !x) return 0;
     uint64_t n_blocks = (in_dim + 31) / 32;
 
@@ -1030,9 +1029,6 @@ int ds4_gpu_matmul_f16_tensor(
 {
     (void)model_map; (void)model_size;
     if (!out || !x) return 0;
-    fprintf(stderr, "F16MATMUL: x[0]=%.6f x[100]=%.6f in_dim=%lu out_dim=%lu\n",
-        ((const float*)x->ptr)[0], ((const float*)x->ptr)[100],
-        (unsigned long)in_dim, (unsigned long)out_dim);
 
     auto si = g_vk.shader_map.find("matmul_f16");
     if (si == g_vk.shader_map.end()) return 0;
@@ -1304,7 +1300,6 @@ int ds4_gpu_store_raw_kv_batch_tensor(ds4_gpu_tensor *raw_cache, const ds4_gpu_t
     uint32_t raw_cap, uint32_t pos0, uint32_t n_tokens, uint32_t head_dim)
 {
     if (!raw_cache || !kv) return 0;
-    fprintf(stderr, "KV_STORE pos0=%u n=%u hd=%u\n", pos0, n_tokens, head_dim);
     float *cache = (float*)raw_cache->ptr;
     const float *kvp = (const float*)kv->ptr;
     /* Row size = n_head * head_dim per token. Compute from total size. */
@@ -1480,8 +1475,7 @@ static bool dispatch_simple(const char *shader_name,
     uint32_t grid_x, uint32_t grid_y)
 {
     auto *sh = get_shader(shader_name);
-    if (!sh) { fprintf(stderr, "dis %s NOT FOUND\n", shader_name); return false; }
-    fprintf(stderr, "dis %s gx=%u gy=%u\n", shader_name, grid_x, grid_y);
+    if (!sh) return false;
     auto &c = get_cmd_ctx();
     vkCmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sh->pipeline);
     if (!prepare_generic_ds(sh->desc_layout, c.ds_generic)) return false;

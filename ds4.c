@@ -27171,18 +27171,10 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
 
 int ds4_session_eval(ds4_session *s, int token, char *err, size_t errlen) {
     int r = ds4_session_eval_internal(s, token, true, err, errlen);
-    static int first_call = 1;
-    if (first_call) {
-        first_call = 0;
-        fprintf(stderr, "LOGITS[0..7]=%.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f (token=%d)\n",
-            s->logits[0], s->logits[1], s->logits[2], s->logits[3],
-            s->logits[4], s->logits[5], s->logits[6], s->logits[7], token);
-    }
     return r;
 }
 
 /* Speculative decode state machine:
- * 1. commit the normal target token and use its logits to validate draft[0];
  * 2. let MTP recursively draft a tiny suffix from its own raw-cache frontier;
  * 3. verify the suffix with the target graph, committing only the accepted
  *    prefix and rolling back speculative Metal state on miss;
