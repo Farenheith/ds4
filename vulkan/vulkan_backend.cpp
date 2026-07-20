@@ -1295,6 +1295,11 @@ int ds4_gpu_dsv4_qkv_rms_norm_rows_tensor(
 /* ---- CPU fallbacks for remaining critical functions ---- */
 extern "C" {
 
+/* Forward declarations for GPU dispatch helpers (defined later in this file) */
+static bool find_buf(const void *ptr, VkBuffer &buf, VkDeviceSize &off);
+static bool dispatch_simple(const char *name, VkDescriptorBufferInfo *bufs,
+    int nb, const void *pc, uint32_t pcs, uint32_t gx, uint32_t gy);
+
 int ds4_gpu_store_raw_kv_batch_tensor(ds4_gpu_tensor *raw_cache, const ds4_gpu_tensor *kv,
     uint32_t raw_cap, uint32_t pos0, uint32_t n_tokens, uint32_t head_dim)
 {
@@ -1321,34 +1326,14 @@ int ds4_gpu_attention_decode_raw_batch_heads_tensor(ds4_gpu_tensor *heads,
 {
     (void)mm; (void)ms; (void)sinks_off;
     if (!heads || !q || !raw_kv) return 0;
-    fprintf(stderr, "ATTN_CPU n_tok=%u n_raw=%u pos0=%u win=%u cap=%u\n", n_tokens, n_raw, pos0, window, raw_cap);
-    float *h = (float*)heads->ptr;
-    const float *qp = (const float*)q->ptr;
-    const float *kv = (const float*)raw_kv->ptr;
-    uint64_t kv_row = (uint64_t)n_head * head_dim;
-    for (uint32_t t = 0; t < n_tokens; t++) {
-        for (uint32_t hd = 0; hd < n_head; hd++) {
-            uint64_t q_off = (uint64_t)t * kv_row + (uint64_t)hd * head_dim;
-            /* Simple dot-product attention over KV cache window */
-            double max_score = -1e38;
-            uint32_t best_kv = 0;
-            uint32_t n_kv = n_raw < window ? n_raw : window;
-            uint32_t kv_start = (n_raw >= window) ? (pos0 + n_tokens - window) : 0;
-            for (uint32_t k = 0; k < n_kv; k++) {
-                uint32_t kv_row_idx = (kv_start + k) % raw_cap;
-                double score = 0.0;
-                for (uint32_t i = 0; i < head_dim; i++)
-                    score += (double)qp[q_off + i] * (double)kv[(uint64_t)kv_row_idx * kv_row + (uint64_t)hd * head_dim + i];
-                if (score > max_score) { max_score = score; best_kv = k; }
-            }
-            /* Copy best KV value to output */
-            uint32_t best_row = (kv_start + best_kv) % raw_cap;
-            memcpy(h + (uint64_t)t * kv_row + (uint64_t)hd * head_dim,
-                   kv + (uint64_t)best_row * kv_row + (uint64_t)hd * head_dim,
-                   head_dim * sizeof(float));
-        }
-    }
-    return 1;
+    /* GPU attention dispatch */
+    VkBuffer qb,kb,ob; VkDeviceSize qo,ko,oo;
+    if (!find_buf(q->ptr,qb,qo)||!find_buf(raw_kv->ptr,kb,ko)||!find_buf(heads->ptr,ob,oo)) return 0;
+    uint64_t rs_ = (uint64_t)n_head * head_dim;
+    VkDescriptorBufferInfo bufs[4] = {{qb,qo,(VkDeviceSize)n_tokens*rs_*4},
+        {kb,ko,(VkDeviceSize)raw_cap*rs_*4},{VK_NULL_HANDLE,0,VK_WHOLE_SIZE},{ob,oo,(VkDeviceSize)n_tokens*rs_*4}};
+    struct{uint32_t nh,hd,nt,nr,rc,w,p0,rs_u,us;}pc={n_head,head_dim,n_tokens,n_raw,raw_cap,window,pos0,raw_start,0};
+    return dispatch_simple("attention_decode_raw",bufs,4,&pc,sizeof(pc),n_head,n_tokens)?1:0;
 }
 
 int ds4_gpu_hc_weighted_sum_split_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *rhc,
