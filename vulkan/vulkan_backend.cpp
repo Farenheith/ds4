@@ -837,28 +837,29 @@ static inline float f16_to_f32(uint16_t h) {
 
 /* ---- Simple GPU ops with CPU fallback ---- */
 
+/* Forward declarations for GPU dispatch helpers */
+static bool find_buf(const void *ptr, VkBuffer &buf, VkDeviceSize &off);
+static bool dispatch_simple(const char *name, VkDescriptorBufferInfo *bufs,
+    int nb, const void *pc, uint32_t pcs, uint32_t gx, uint32_t gy);
+
 int ds4_gpu_rms_norm_plain_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
                                    uint32_t n, float eps) {
     if (!out || !x) return 0;
-    float *op = (float*)out->ptr; const float *xp = (const float*)x->ptr;
-    double sum = 0.0; for (uint32_t i = 0; i < n; i++) sum += (double)xp[i] * xp[i];
-    float rcp = 1.0f / sqrtf((float)(sum / n) + eps);
-    for (uint32_t i = 0; i < n; i++) op[i] = xp[i] * rcp;
-    return 1;
+    VkBuffer ib, ob; VkDeviceSize io, oo;
+    if (!find_buf(x->ptr, ib, io) || !find_buf(out->ptr, ob, oo)) return 0;
+    VkDescriptorBufferInfo bufs[2] = {{ib, io, (VkDeviceSize)n*4},{ob, oo, (VkDeviceSize)n*4}};
+    struct{uint32_t n,rows;float eps;}pc={n,1,eps};
+    return dispatch_simple("rms_norm",bufs,2,&pc,sizeof(pc),1,1)?1:0;
 }
 
 int ds4_gpu_rms_norm_plain_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
                                         uint32_t n, uint32_t rows, float eps) {
     if (!out || !x) return 0;
-    float *op = (float*)out->ptr; const float *xp = (const float*)x->ptr;
-    fprintf(stderr, "RMS_NORM: x[0]=%.6f x[100]=%.6f n=%u rows=%u\n", xp[0], xp[100], n, rows);
-    for (uint32_t r = 0; r < rows; r++) {
-        double sum = 0.0;
-        for (uint32_t i = 0; i < n; i++) sum += (double)xp[r * n + i] * xp[r * n + i];
-        float rcp = 1.0f / sqrtf((float)(sum / n) + eps);
-        for (uint32_t i = 0; i < n; i++) op[r * n + i] = xp[r * n + i] * rcp;
-    }
-    return 1;
+    VkBuffer ib, ob; VkDeviceSize io, oo;
+    if (!find_buf(x->ptr, ib, io) || !find_buf(out->ptr, ob, oo)) return 0;
+    VkDescriptorBufferInfo bufs[2] = {{ib, io, (VkDeviceSize)n*rows*4},{ob, oo, (VkDeviceSize)n*rows*4}};
+    struct{uint32_t n,rows;float eps;}pc={n,rows,eps};
+    return dispatch_simple("rms_norm",bufs,2,&pc,sizeof(pc),rows,1)?1:0;
 }
 
 int ds4_gpu_rms_norm_weight_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
@@ -866,13 +867,34 @@ int ds4_gpu_rms_norm_weight_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
                                     uint32_t n, float eps) {
     (void)ms;
     if (!out || !x) return 0;
-    /* RMS norm weight is stored as F16 in the model map */
-    const uint16_t *w_f16 = (const uint16_t*)((const char*)mm + woff);
-    float *op = (float*)out->ptr; const float *xp = (const float*)x->ptr;
-    double sum = 0.0; for (uint32_t i = 0; i < n; i++) sum += (double)xp[i] * xp[i];
-    float rcp = 1.0f / sqrtf((float)(sum / n) + eps);
-    for (uint32_t i = 0; i < n; i++) op[i] = xp[i] * rcp * f16_to_f32(w_f16[i]);
-    return 1;
+    VkBuffer ib, ob; VkDeviceSize io, oo;
+    if (!find_buf(x->ptr, ib, io) || !find_buf(out->ptr, ob, oo)) return 0;
+    /* Cache F32 weight buffers by model offset */
+    static std::unordered_map<uint64_t, VkBuffer> wbuf_map;
+    static std::unordered_map<uint64_t, VmaAllocation> walloc_map;
+    VkBuffer wb = VK_NULL_HANDLE;
+    auto wit = wbuf_map.find(woff);
+    if (wit != wbuf_map.end()) {
+        wb = wit->second;
+    } else {
+        VkDeviceSize wbytes = (VkDeviceSize)n * 4;
+        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = wbytes; bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VmaAllocationCreateInfo aci = {};
+        aci.usage = VMA_MEMORY_USAGE_AUTO;
+        VmaAllocation alloc;
+        if (vmaCreateBuffer(g_vk.allocator, &bci, &aci, &wb, &alloc, nullptr) != VK_SUCCESS) return 0;
+        void *map; vmaMapMemory(g_vk.allocator, alloc, &map);
+        const uint16_t *wf16 = (const uint16_t*)((const char*)mm + woff);
+        float *tmp = (float*)map;
+        for (uint32_t i = 0; i < n; i++) tmp[i] = f16_to_f32(wf16[i]);
+        vmaUnmapMemory(g_vk.allocator, alloc);
+        wbuf_map[woff] = wb;
+        walloc_map[woff] = alloc;
+    }
+    VkDescriptorBufferInfo bufs[3] = {{ib, io, (VkDeviceSize)n*4},{wb, 0, (VkDeviceSize)n*4},{ob, oo, (VkDeviceSize)n*4}};
+    struct{uint32_t n,rows;float eps;}pc={n,1,eps};
+    return dispatch_simple("rms_norm_weight",bufs,3,&pc,sizeof(pc),1,1)?1:0;
 }
 
 int ds4_gpu_swiglu_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *gate,
@@ -1290,11 +1312,6 @@ int ds4_gpu_dsv4_qkv_rms_norm_rows_tensor(
 
 /* ---- CPU fallbacks for remaining critical functions ---- */
 extern "C" {
-
-/* Forward declarations for GPU dispatch helpers (defined later in this file) */
-static bool find_buf(const void *ptr, VkBuffer &buf, VkDeviceSize &off);
-static bool dispatch_simple(const char *name, VkDescriptorBufferInfo *bufs,
-    int nb, const void *pc, uint32_t pcs, uint32_t gx, uint32_t gy);
 
 int ds4_gpu_store_raw_kv_batch_tensor(ds4_gpu_tensor *raw_cache, const ds4_gpu_tensor *kv,
     uint32_t raw_cap, uint32_t pos0, uint32_t n_tokens, uint32_t head_dim)
