@@ -878,31 +878,22 @@ int ds4_gpu_rms_norm_weight_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
                 VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
                 bci.size = wb; bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
                 VmaAllocationCreateInfo aci = {};
+                aci.usage = VMA_MEMORY_USAGE_AUTO;
                 aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
-                if (vmaCreateBuffer(g_vk.allocator, &bci, &aci, &w_buf, &w_alloc, nullptr) == VK_SUCCESS) {
-                    void *map; vmaMapMemory(g_vk.allocator, w_alloc, &map);
+                VkResult cr = vmaCreateBuffer(g_vk.allocator, &bci, &aci, &w_buf, &w_alloc, nullptr);
+                if (cr != VK_SUCCESS) { w_buf = VK_NULL_HANDLE; w_alloc = VK_NULL_HANDLE; }
+            }
+            if (w_buf != VK_NULL_HANDLE && w_alloc != VK_NULL_HANDLE) {
+                void *pmap = nullptr;
+                VkResult mr = vmaMapMemory(g_vk.allocator, w_alloc, &pmap);
+                if (mr == VK_SUCCESS && pmap) {
                     const uint16_t *wf16 = (const uint16_t*)((const char*)mm + woff);
-                    for (uint32_t i = 0; i < n; i++) ((float*)map)[i] = f16_to_f32(wf16[i]);
+                    for (uint32_t i = 0; i < n; i++) ((float*)pmap)[i] = f16_to_f32(wf16[i]);
                     vmaUnmapMemory(g_vk.allocator, w_alloc);
-                    void *pmap; VkResult mr = vmaMapMemory(g_vk.allocator, w_alloc, &pmap);
-                    if (mr == VK_SUCCESS) {
-                        for (uint32_t i = 0; i < n; i++) ((float*)pmap)[i] = f16_to_f32(wf16[i]);
-                        vmaUnmapMemory(g_vk.allocator, w_alloc);
-                    }
-                    VkDescriptorBufferInfo bufs[3];
                     VkDescriptorBufferInfo bufs[3] = {{ib,io,(VkDeviceSize)n*4},{w_buf,0,(VkDeviceSize)n*4},{ob,oo,(VkDeviceSize)n*4}};
                     struct{uint32_t n,r;float e;}pc={n,1,eps};
                     if (dispatch_simple("rms_norm_weight",bufs,3,&pc,sizeof(pc),1,1)) return 1;
                 }
-            } else {
-                /* Buffer exists, just upload new weights */
-                void *map; vmaMapMemory(g_vk.allocator, w_alloc, &map);
-                const uint16_t *wf16 = (const uint16_t*)((const char*)mm + woff);
-                for (uint32_t i = 0; i < n; i++) ((float*)map)[i] = f16_to_f32(wf16[i]);
-                vmaUnmapMemory(g_vk.allocator, w_alloc);
-                VkDescriptorBufferInfo bufs[3] = {{ib,io,(VkDeviceSize)n*4},{w_buf,0,(VkDeviceSize)n*4},{ob,oo,(VkDeviceSize)n*4}};
-                struct{uint32_t n,r;float e;}pc={n,1,eps};
-                if (dispatch_simple("rms_norm_weight",bufs,3,&pc,sizeof(pc),1,1)) return 1;
             }
         }
     }
