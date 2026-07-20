@@ -1352,14 +1352,13 @@ int ds4_gpu_hc_weighted_sum_split_tensor(ds4_gpu_tensor *out, const ds4_gpu_tens
     const ds4_gpu_tensor *split, uint32_t n_embd, uint32_t n_hc)
 {
     if (!out || !rhc || !split) return 0;
-    const float *sp = (const float*)split->ptr;
-    const float *rp = (const float*)rhc->ptr;
-    float *op = (float*)out->ptr;
-    memset(op, 0, n_embd * sizeof(float));
-    for (uint32_t h = 0; h < n_hc; h++)
-        for (uint32_t i = 0; i < n_embd; i++)
-            op[i] += rp[h * n_embd + i] * sp[h];
-    return 1;
+    VkBuffer rb, sb, ob; VkDeviceSize ro, so, oo;
+    if (!find_buf(rhc->ptr, rb, ro) || !find_buf(split->ptr, sb, so) || !find_buf(out->ptr, ob, oo)) return 0;
+    VkDeviceSize bs = (VkDeviceSize)n_embd * 4;
+    VkDescriptorBufferInfo bufs[3] = {{rb, ro, (VkDeviceSize)n_hc * bs},{sb, so, (VkDeviceSize)rhc->bytes},{ob, oo, bs}};
+    struct{uint32_t ne, nhc, nt;}pc={n_embd, n_hc, 1};
+    uint32_t gx = (n_embd + 255) / 256;
+    return dispatch_simple("hc_weighted_sum",bufs,3,&pc,sizeof(pc),gx,1)?1:0;
 }
 
 int ds4_gpu_hc_split_weighted_sum_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *split,
@@ -1376,16 +1375,17 @@ int ds4_gpu_hc_expand_split_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor 
     uint32_t n_embd, uint32_t n_hc)
 {
     if (!out_hc || !block_out || !residual_hc || !split) return 0;
-    float *o = (float*)out_hc->ptr;
-    const float *bo = (const float*)block_out->ptr;
-    const float *rh = (const float*)residual_hc->ptr;
-    const float *sp = (const float*)split->ptr;
-    for (uint32_t h = 0; h < n_hc; h++) {
-        float w = sp[n_hc + h];
-        for (uint32_t i = 0; i < n_embd; i++)
-            o[h * n_embd + i] = w * bo[i] + rh[h * n_embd + i];
-    }
-    return 1;
+    VkBuffer bb, rb, sb, ob; VkDeviceSize bo, ro, so, oo;
+    if (!find_buf(block_out->ptr, bb, bo) || !find_buf(residual_hc->ptr, rb, ro) ||
+        !find_buf(split->ptr, sb, so) || !find_buf(out_hc->ptr, ob, oo)) return 0;
+    VkDeviceSize bs = (VkDeviceSize)n_embd * 4;
+    VkDescriptorBufferInfo bufs[4] = {
+        {bb, bo, bs}, {rb, ro, (VkDeviceSize)n_hc * bs},
+        {sb, so, (VkDeviceSize)((2 + n_hc) * n_hc) * 4}, {ob, oo, (VkDeviceSize)n_hc * bs}};
+    struct{uint32_t ne, nhc, nt;}pc={n_embd, n_hc, 1};
+    uint32_t total = n_hc * n_embd;
+    uint32_t gx = (total + 255) / 256;
+    return dispatch_simple("hc_expand",bufs,4,&pc,sizeof(pc),gx,1)?1:0;
 }
 
 int ds4_gpu_router_select_batch_tensor(ds4_gpu_tensor *selected, ds4_gpu_tensor *weights,
