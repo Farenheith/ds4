@@ -881,7 +881,7 @@ int ds4_gpu_rms_norm_weight_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = wbytes; bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         VmaAllocationCreateInfo aci = {};
-        aci.usage = VMA_MEMORY_USAGE_AUTO;
+        aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
         VmaAllocation alloc;
         if (vmaCreateBuffer(g_vk.allocator, &bci, &aci, &wb, &alloc, nullptr) != VK_SUCCESS) return 0;
         void *map; vmaMapMemory(g_vk.allocator, alloc, &map);
@@ -1355,7 +1355,7 @@ int ds4_gpu_hc_weighted_sum_split_tensor(ds4_gpu_tensor *out, const ds4_gpu_tens
     VkBuffer rb, sb, ob; VkDeviceSize ro, so, oo;
     if (!find_buf(rhc->ptr, rb, ro) || !find_buf(split->ptr, sb, so) || !find_buf(out->ptr, ob, oo)) return 0;
     VkDeviceSize bs = (VkDeviceSize)n_embd * 4;
-    VkDescriptorBufferInfo bufs[3] = {{rb, ro, (VkDeviceSize)n_hc * bs},{sb, so, (VkDeviceSize)rhc->bytes},{ob, oo, bs}};
+    VkDescriptorBufferInfo bufs[3] = {{rb, ro, (VkDeviceSize)n_hc * bs},{sb, so, split->bytes},{ob, oo, bs}};
     struct{uint32_t ne, nhc, nt;}pc={n_embd, n_hc, 1};
     uint32_t gx = (n_embd + 255) / 256;
     return dispatch_simple("hc_weighted_sum",bufs,3,&pc,sizeof(pc),gx,1)?1:0;
