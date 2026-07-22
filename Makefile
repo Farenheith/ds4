@@ -109,7 +109,7 @@ strix-halo:
 		CORE_OBJS="ds4.o ds4_distributed.o ds4_ssd.o ds4_rocm.o" \
 		CFLAGS="$(CFLAGS) -DDS4_ROCM_BUILD" \
 		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
-		DS4_LINK_LIBS="$(ROCM_LDLIBS)"
+		DS4_LINK_LIBS="-lamdhip64 -lm -pthread -lhipblas -lhipblaslt"
 
 rocm: strix-halo
 
