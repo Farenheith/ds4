@@ -1121,13 +1121,16 @@ int ds4_gpu_attn_q_b_f16_head_rms_rope_tail_tensor(
     float ext_factor, float attn_factor, float beta_fast, float beta_slow,
     float eps)
 {
-    (void)q_half; (void)model_size; (void)w_off; (void)in_dim; (void)out_dim;
-    (void)qr_norm; (void)n_ctx_orig; (void)inverse;
-    (void)ext_factor; (void)attn_factor; (void)beta_fast; (void)beta_slow;
-    /* Fused Q_B matmul + head_rms_norm + rope.
-     * Since we implement matmul_q8_0 and head_rms_norm separately,
-     * just call them in sequence. For now, return 1 (stub).
-     * The caller has a fallback path. */
+    (void)q_half; (void)model_size; (void)inverse;
+    if (!q || !qr_norm || !model_map) return 0;
+    /* Fused Q_B matmul + head_rms_norm + rope, decomposed into the
+     * existing single-op implementations (CPU fallbacks in this backend). */
+    if (!ds4_gpu_matmul_q8_0_tensor(q, model_map, model_size, w_off,
+                                    in_dim, out_dim, qr_norm, n_tok)) return 0;
+    if (!ds4_gpu_head_rms_norm_tensor(q, n_tok, n_head, head_dim, eps)) return 0;
+    if (!ds4_gpu_rope_tail_tensor(q, n_tok, n_head, head_dim, n_rot, pos0,
+                                  n_ctx_orig, false, freq_base, freq_scale,
+                                  ext_factor, attn_factor, beta_fast, beta_slow)) return 0;
     return 1;
 }
 
@@ -1348,13 +1351,13 @@ extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out,
     uint32_t eid, uint32_t emd, uint32_t od,
     const ds4_gpu_tensor *sel, const ds4_gpu_tensor *wgt,
     uint32_t ne, uint32_t neu, float clamp, const ds4_gpu_tensor *x,
-    uint32_t li, uint32_t nt, bool *mid_f16)
+    uint32_t li, uint32_t nt, bool *mid_f16, bool force_resident)
 {
     (void)gate; (void)up; (void)mid; (void)down; (void)ms;
     (void)gt; (void)dt; (void)go; (void)uo; (void)doff;
     (void)geb; (void)grb; (void)deb; (void)drb;
     (void)eid; (void)emd; (void)ne; (void)li;
-    (void)mid_f16;
+    (void)mid_f16; (void)force_resident;
     if (!out || !sel || !wgt || !x || !mm) return 0;
     
     int *selected = (int*)sel->ptr;
